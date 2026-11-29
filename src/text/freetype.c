@@ -26,6 +26,7 @@
 #include "image/pixmap.h"
 #include "image/image.h"
 #include "text.h"
+#include "bidi.h"
 #include "arch/arch.h"
 
 #include "fileaccess/fileaccess.h"
@@ -699,6 +700,7 @@ typedef struct line {
   int default_height;
   uint32_t color;
   int xoffset;
+  uint8_t base_dir;
   enum {
     LINE_TYPE_TEXT = 0,
     LINE_TYPE_HR,
@@ -917,6 +919,103 @@ draw_glyphs(pixmap_t *pm, struct line_queue *lq, int target_height,
 }
 
 /**
+ * Return the token count up to the next explicit line/paragraph break.
+ */
+static int
+paragraph_len(const uint32_t *uc, int start, int total_len)
+{
+  int k = start;
+  while(k < total_len) {
+    uint32_t c = uc[k];
+    if(c == '\n' || c == TR_CODE_NEWLINE || c == TR_CODE_START || c == TR_CODE_HR)
+      break;
+    k++;
+  }
+  return k - start;
+}
+
+/**
+ * Reorder a single wrapped line visually according to Unicode BiDi rules,
+ * mirror odd-level brackets, and recompute visual kerning and line width.
+ */
+static void
+reorder_line_bidi(line_t *li, item_t *items,
+                  const char *default_font, int default_domain)
+{
+  const int n = li->count;
+  if(n <= 0)
+    return;
+
+  uint32_t stack_codes[256];
+  uint32_t stack_mirrored[256];
+  int stack_order[256];
+  item_t stack_tmp[256];
+
+  uint32_t *codes = (n <= 256) ? stack_codes : malloc(sizeof(uint32_t) * n);
+  uint32_t *mirrored = (n <= 256) ? stack_mirrored : malloc(sizeof(uint32_t) * n);
+  int *order = (n <= 256) ? stack_order : malloc(sizeof(int) * n);
+  item_t *tmp = (n <= 256) ? stack_tmp : malloc(sizeof(item_t) * n);
+
+  if(!codes || !mirrored || !order || !tmp)
+    goto cleanup;
+
+  for(int j = 0; j < n; j++)
+    codes[j] = (uint32_t)items[li->start + j].code;
+
+  if(!text_bidi_reorder_indices(codes, n, li->base_dir, order, mirrored))
+    goto cleanup;
+
+  for(int j = 0; j < n; j++) {
+    item_t it = items[li->start + order[j]];
+    if(mirrored[j] != (uint32_t)it.code && it.g != NULL) {
+      glyph_t *mg = glyph_get((int)mirrored[j], it.g->size, it.g->style,
+                              it.g->face->lookup_name ?: default_font,
+                              it.g->face->lookup_font_domain >= 0 ?
+                              it.g->face->lookup_font_domain : default_domain);
+      if(mg != NULL) {
+        it.g = mg;
+        it.code = (int)mirrored[j];
+        it.adv_x = mg->adv_x;
+      }
+    }
+    tmp[j] = it;
+  }
+
+  /* Recompute kerning and line width in the final left-to-right visual order. */
+  int w = li->xoffset;
+  FT_UInt prev_gi = 0;
+  FT_Vector delta;
+  for(int j = 0; j < n; j++) {
+    glyph_t *g = tmp[j].g;
+    if(g != NULL && FT_HAS_KERNING(g->face->face) && g->gi && prev_gi) {
+      face_set_size(g->face, g->size);
+      FT_Get_Kerning(g->face->face, prev_gi, g->gi, FT_KERNING_DEFAULT, &delta);
+      tmp[j].kerning = delta.x;
+    } else {
+      tmp[j].kerning = 0;
+    }
+    w += tmp[j].adv_x;
+    if(j > 0)
+      w += tmp[j].kerning;
+    else if(g != NULL)
+      w += g->bbox.xMin;
+    prev_gi = g ? g->gi : 0;
+  }
+
+  memcpy(&items[li->start], tmp, sizeof(item_t) * n);
+  li->width = w;
+
+  if(li->alignment == TR_ALIGN_AUTO && li->base_dir)
+    li->alignment = TR_ALIGN_RIGHT;
+
+cleanup:
+  if(codes != stack_codes) free(codes);
+  if(mirrored != stack_mirrored) free(mirrored);
+  if(order != stack_order) free(order);
+  if(tmp != stack_tmp) free(tmp);
+}
+
+/**
  *
  */
 static struct image *
@@ -993,13 +1092,32 @@ text_render0(const uint32_t *uc, const int len,
   prev = 0;
   li = NULL;
 
-  items = malloc(sizeof(item_t) * len);
+  int uclen = len;
+  uint32_t *shaped_uc = NULL;
+  if(uclen > 0 && text_has_rtl_or_arabic(uc, uclen)) {
+    shaped_uc = malloc(sizeof(uint32_t) * uclen);
+    if(shaped_uc != NULL) {
+      uclen = text_arabic_shape(uc, uclen, shaped_uc);
+      uc = shaped_uc;
+    }
+  }
+
+  if(uclen <= 0) {
+    free(shaped_uc);
+    return NULL;
+  }
+
+  items = malloc(sizeof(item_t) * uclen);
+  if(items == NULL) {
+    free(shaped_uc);
+    return NULL;
+  }
 
   int out = 0;
   int alignment = global_alignment;
   int set_margin = 0;
 
-  for(i = 0; i < len; i++) {
+  for(i = 0; i < uclen; i++) {
 
     if(li == NULL) {
       li = alloca(sizeof(line_t));
@@ -1010,6 +1128,8 @@ text_render0(const uint32_t *uc, const int len,
       li->xspace = 0;
       li->xoffset = 0;
       li->alignment = alignment;
+      li->base_dir = (uint8_t)text_bidi_base_dir(uc + i,
+                                                 paragraph_len(uc, i, uclen));
       TAILQ_INSERT_TAIL(&lq, li, link);
       prev = 0;
     }
@@ -1245,6 +1365,7 @@ text_render0(const uint32_t *uc, const int len,
 	  lix->xspace = 0;
 	  lix->xoffset = wrap_margin;
 	  lix->alignment = global_alignment;
+	  lix->base_dir = li->base_dir;
 	  TAILQ_INSERT_AFTER(&lq, li, lix, link);
 	  next= lix;
 	  ti_flags |= IMAGE_TEXT_WRAPPED;
@@ -1292,13 +1413,16 @@ text_render0(const uint32_t *uc, const int len,
     }
 
     li->width = w;
-    siz_x = MAX(w, siz_x);
+    if(!(flags & TR_RENDER_CHARACTER_POS))
+      reorder_line_bidi(li, items, default_font, default_domain);
+    siz_x = MAX(li->width, siz_x);
     lines++;
 
   }
 
   if(siz_x < 5) {
     free(items);
+    free(shaped_uc);
     return NULL;
   }
 
@@ -1451,6 +1575,7 @@ text_render0(const uint32_t *uc, const int len,
                 origin_y, margin, 2, ti);
   }
   free(items);
+  free(shaped_uc);
 
   if(stroker != NULL)
     FT_Stroker_Done(stroker);
@@ -1515,10 +1640,10 @@ freetype_init(void)
   hts_mutex_init(&text_mutex);
 
   snprintf(url, sizeof(url),
-	   "%s/res/fonts/liberation/LiberationSans-Regular.ttf",
+	   "%s/res/fonts/noto/NotoSansArabic-Regular.ttf",
 	   app_dataroot());
 
-  freetype_load_default_font(url, 0);
+  freetype_load_default_font(url, 102);
 
 #ifdef __APPLE__
   freetype_load_default_font("file:///Library/Fonts/Arial Unicode.ttf", 1);

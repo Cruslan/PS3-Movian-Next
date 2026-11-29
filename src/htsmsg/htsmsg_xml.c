@@ -819,6 +819,12 @@ htsmsg_parse_prolog(xmlparser_t *xp, char *src, buf_t *buf)
   const char *encoding;
 
   while(1) {
+    /* Parse helpers return NULL on malformed prolog constructs */
+    if(src == NULL) {
+      htsmsg_release(pis);
+      return NULL;
+    }
+
     if(*src == 0)
       break;
 

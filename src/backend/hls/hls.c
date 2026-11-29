@@ -2201,6 +2201,9 @@ hls_play_extm3u(char *buf, const char *url, media_pipe_t *mp,
       else if((v = mystrbegins(s, "#EXT-X-STREAM-INF:")) != NULL)
         hls_ext_x_stream_inf(&h, v, &hv, &h.h_primary);
       else if(s[0] != '#') {
+        /* Ignore stray non-comment lines before any #EXT-X-STREAM-INF header */
+        if(hv == NULL)
+          continue;
         hv->hv_initial = first_variant;
         first_variant = 0;
         hls_add_variant(&h, s, hv, &h.h_primary, NULL);

@@ -1944,7 +1944,7 @@ fa_url_get_last_component_i(fa_protocol_t *fap, const char *filename,
 void
 fa_url_get_last_component(char *dst, size_t dstlen, const char *url)
 {
-  fa_protocol_t *fap;
+  fa_protocol_t *fap = NULL;
   char *filename;
 
   if(dstlen == 0)
@@ -1966,12 +1966,12 @@ rstr_t *
 fa_get_title(const char *url)
 {
   char str[256];
-  fa_protocol_t *fap;
+  fa_protocol_t *fap = NULL;
   char *filename;
 
   filename = fa_resolve_proto(url, &fap, NULL, 0);
 
-  if(filename != NULL && fap->fap_title != NULL) {
+  if(filename != NULL && fap != NULL && fap->fap_title != NULL) {
 
     rstr_t *r = fap->fap_title(fap, filename);
 

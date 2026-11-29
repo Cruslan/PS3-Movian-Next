@@ -47,6 +47,7 @@ static atomic_t audio_id_tally;
 
 float audio_master_volume = 1.0;
 int   audio_master_mute = 0;
+atomic_t audio_reconfig_serial;
 
 static void *audio_decode_thread(void *aux);
 
@@ -179,6 +180,7 @@ audio_decoder_create(struct media_pipe *mp)
   ad->ad_epoch = 0;
   ad->ad_vol_scale = 1.0f;
   ad->ad_id = atomic_add_and_fetch(&audio_id_tally, 1);
+  ad->ad_reconfig_serial = atomic_get(&audio_reconfig_serial);
   hts_thread_create_joinable("audio decoder", &ad->ad_tid,
                              audio_decode_thread, ad, THREAD_PRIO_AUDIO);
   return ad;
@@ -448,12 +450,16 @@ audio_handle_frame(audio_decoder_t *ad, media_pipe_t *mp,
     mb->mb_user_time = PTS_UNSET;
   }
 
+  int cur_reconfig_serial = atomic_get(&audio_reconfig_serial);
+
   if(frame->sample_rate    != ad->ad_in_sample_rate ||
      frame->format         != ad->ad_in_sample_format ||
      frame_channel_layout  != ad->ad_in_channel_layout ||
+     cur_reconfig_serial   != ad->ad_reconfig_serial ||
      ad->ad_want_reconfig) {
 
     ad->ad_want_reconfig = 0;
+    ad->ad_reconfig_serial = cur_reconfig_serial;
     ad->ad_in_sample_rate    = frame->sample_rate;
     ad->ad_in_sample_format  = frame->format;
     ad->ad_in_channel_layout = frame_channel_layout;
@@ -480,6 +486,16 @@ audio_handle_frame(audio_decoder_t *ad, media_pipe_t *mp,
                                    &out_layout, ad->ad_out_sample_format, ad->ad_out_sample_rate,
                                    &in_layout, ad->ad_in_sample_format, ad->ad_in_sample_rate,
                                    0, NULL);
+
+    if(r_swr >= 0 && ad->ad_avr != NULL) {
+      /*
+       * FFmpeg libswresample defaults lfe_mix_level to 0.0, muting the .1 LFE
+       * channel during stereo downmixing. Use standard 0.5 (-9 dB per L/R via
+       * M_SQRT1_2) alongside default 0.707 center/surround weights so LFE remains
+       * audible without clipping on stereo TVs and headphones.
+       */
+      av_opt_set_double(ad->ad_avr, "lfe_mix_level", 0.5, 0);
+    }
 
     char buf1[128];
     char buf2[128];

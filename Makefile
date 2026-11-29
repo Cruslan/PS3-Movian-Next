@@ -20,9 +20,7 @@
 C ?= ${CURDIR}
 BUILDDIR ?= ${C}/build
 
-ifneq ($(wildcard /mnt/nvme1n1p1/Build/upstream-sdk/ps3dev),)
-export PS3DEV	?= /mnt/nvme1n1p1/Build/upstream-sdk/ps3dev
-else ifeq ($(wildcard $(CURDIR)/ps3dev),)
+ifeq ($(wildcard $(CURDIR)/ps3dev),)
 export PS3DEV	?= /usr/local/ps3dev
 else
 export PS3DEV	?= $(CURDIR)/ps3dev
@@ -40,7 +38,8 @@ PKGNAME		?= movian-next
 ICON0		:= $(CURDIR)/support/ps3icon.png
 SFOXML		:= $(CURDIR)/support/sfo.xml
 
-SDK_RELEASE	:= nightly-2026-07-26
+SDK_REPO	:= Cruslan/ps3dev
+SDK_RELEASE	:= nightly-2026-11-05
 HOST_OS		:= $(shell uname -s)
 HOST_ARCH	:= $(shell uname -m)
 
@@ -54,7 +53,7 @@ else
 $(error Unsupported build host: $(HOST_OS)-$(HOST_ARCH))
 endif
 
-SDK_URL		:= https://github.com/ps3dev/ps3dev/releases/download/$(SDK_RELEASE)/$(SDK_ASSET)
+SDK_URL		:= https://github.com/$(SDK_REPO)/releases/download/$(SDK_RELEASE)/$(SDK_ASSET)
 SDK_TAR		:= $(SDK_ASSET)
 
 # Toolchain definitions
@@ -71,7 +70,6 @@ MAKE_SELF_NPDRM	:= $(PS3DEV)/bin/make_self_npdrm
 MAKE_SELF	:= $(PS3DEV)/bin/make_self
 SFO		:= $(PS3DEV)/bin/sfo
 PKG		:= $(PS3DEV)/bin/pkg
-PACKAGE_FINALIZE:= $(PS3DEV)/bin/package_finalize
 MKBUNDLE	:= $(CURDIR)/support/mkbundle
 CGC		?= $(shell which cgc 2>/dev/null || echo /opt/nvidia-cg-toolkit/bin/cgc)
 CGCOMP		?= $(PS3DEV)/bin/cgcomp
@@ -262,8 +260,6 @@ SRCS +=	src/misc/ptrvec.c \
 
 SRCS += ext/minilibs/regexp.c
 
-SRCS-${CONFIG_BSPATCH} += ext/bspatch/bspatch.c
-
 ##############################################################
 # Metadata system
 ##############################################################
@@ -429,7 +425,7 @@ SRCS += src/subtitles/subtitles.c \
 ##############################################################
 # Text rendering
 ##############################################################
-SRCS-$(CONFIG_LIBFREETYPE) += src/text/freetype.c
+SRCS-$(CONFIG_LIBFREETYPE) += src/text/freetype.c src/text/bidi.c
 SRCS += src/text/parser.c
 SRCS += src/text/fontstash.c
 
@@ -775,25 +771,6 @@ ${BUILDDIR}/ext/duktape/%.o : CFLAGS = -Wall ${OPTFLAGS} \
  -fstrict-aliasing -std=c99 -DDUK_OPT_FASTINT #-DDUK_OPT_ASSERTIONS #-DDUK_OPT_DEBUG -DDUK_OPT_DPRINT -DDUK_OPT_DDPRINT -DDUK_OPT_DDDPRINT
 
 ##############################################################
-# VMIR
-##############################################################
-
-SRCS-${CONFIG_VMIR} += \
-	ext/vmir/src/vmir.c \
-	ext/tlsf/tlsf.c \
-	src/np/np.c \
-	src/np/np_fs.c \
-	src/np/np_prop.c \
-	src/np/np_backend.c \
-	src/np/np_stats.c \
-
-${BUILDDIR}/ext/vmir/src/vmir.o : CFLAGS = ${CFLAGS_std} ${OPTFLAGS} -DVMIR_USE_TLSF -Iext/tlsf
-
-${BUILDDIR}/src/np/%.o : CFLAGS = ${CFLAGS_std} ${OPTFLAGS} -DNATIVEPLUGIN_HOST -Inativeplugin/include/
-
-
-
-##############################################################
 # Gumbo
 ##############################################################
 
@@ -886,8 +863,8 @@ ELF         := $(BUILDDIR)/$(APPNAME).elf
 BUNDLE_ELF  := $(BUILDDIR)/$(APPNAME).bundle
 SELF        := $(BUILDDIR)/$(APPNAME).self
 SYMS        := $(BUILDDIR)/$(APPNAME).syms
-PKG_FILE    := $(BUILDDIR)/$(PKGNAME).pkg
-GEOHOT_PKG  := $(BUILDDIR)/$(PKGNAME)_geohot.pkg
+TIMESTAMP   := $(shell date +%Y%m%d_%H%M%S)
+PKG_FILE    := $(BUILDDIR)/$(PKGNAME)-$(TIMESTAMP).pkg
 
 all: pkg
 
@@ -922,11 +899,7 @@ $(PKG_FILE): $(EBOOT) $(BUILDDIR)/PARAM.SFO
 	cp $(BUILDDIR)/PARAM.SFO $(BUILDDIR)/pkg/PARAM.SFO
 	$(PKG) --contentid=$(CONTENTID) $(BUILDDIR)/pkg/ $@
 
-$(GEOHOT_PKG): $(PKG_FILE) Makefile
-	cp $< $@
-	$(PACKAGE_FINALIZE) $@
-
-pkg: $(PKG_FILE) $(GEOHOT_PKG)
+pkg: $(PKG_FILE)
 self: $(SELF)
 eboot: $(EBOOT)
 elf: $(ELF)
@@ -976,6 +949,7 @@ CLEAN_TARGETS = $(BUILDDIR)/src \
 		$(BUILDDIR)/$(APPNAME) \
 		$(BUILDDIR)/$(APPNAME).* \
 		$(BUILDDIR)/$(PKGNAME).* \
+		$(BUILDDIR)/$(PKGNAME)-* \
 		$(BUILDDIR)/$(PKGNAME)_* \
 		$(BUILDDIR)/EBOOT.BIN \
 		$(BUILDDIR)/PARAM.SFO \
@@ -984,8 +958,7 @@ CLEAN_TARGETS = $(BUILDDIR)/src \
 		$(BUILDDIR)/version_git.h \
 		$(BUILDDIR)/*.o \
 		$(BUILDDIR)/*.d \
-		$(PKG_FILE) \
-		$(GEOHOT_PKG)
+		$(PKG_FILE)
 
 clean:
 	@echo "Cleaning Movian application build artifacts..."
@@ -1020,15 +993,39 @@ distclean:
 	@echo "Distclean completed successfully."
 
 prepare:
-	@echo "Downloading PS3 SDK from $(SDK_URL)..."
-	curl --fail --location --output $(SDK_TAR).tmp $(SDK_URL)
-	mv $(SDK_TAR).tmp $(SDK_TAR)
-	@echo "Extracting PS3 SDK to project directory..."
-	tar -xzf $(SDK_TAR) -C .
-	@echo "Cleaning up archive..."
-	gio trash $(SDK_TAR) 2>/dev/null || true
-	@echo "PS3 SDK environment successfully set up in ./ps3dev."
-	@echo "Project is ready to build. Run 'make -j12' to compile."
+	@if [ -L ps3dev ] || [ -h ps3dev ]; then \
+		echo "=========================================================="; \
+		echo "[prepare] Notice: './ps3dev' is a symlink (-> $$(readlink ps3dev))."; \
+		echo "[prepare] Custom SDK link preserved; download and extraction skipped."; \
+		echo "=========================================================="; \
+		exit 0; \
+	elif [ -d ps3dev ]; then \
+		echo "=========================================================="; \
+		echo "[prepare] Info: './ps3dev' directory already exists."; \
+		echo "[prepare] SDK is ready; download and extraction skipped."; \
+		echo "=========================================================="; \
+		exit 0; \
+	fi; \
+	echo "Downloading PS3 SDK ($(SDK_RELEASE)) from $(SDK_URL)..."; \
+	curl --fail --location --progress-bar --output $(SDK_TAR).tmp $(SDK_URL) || { \
+		echo "[prepare] Error: Failed to download SDK ($(SDK_URL))."; \
+		gio trash $(SDK_TAR).tmp 2>/dev/null || true; \
+		exit 1; \
+	}; \
+	mv $(SDK_TAR).tmp $(SDK_TAR); \
+	echo "Extracting PS3 SDK to project directory..."; \
+	tar -xzf $(SDK_TAR) -C . || { \
+		echo "[prepare] Error: Failed to extract SDK archive."; \
+		gio trash $(SDK_TAR) 2>/dev/null || true; \
+		exit 1; \
+	}; \
+	echo "Cleaning up archive..."; \
+	gio trash $(SDK_TAR) 2>/dev/null || true; \
+	echo "=========================================================="; \
+	echo "PS3 SDK environment successfully set up in ./ps3dev."; \
+	echo "Target release: $(SDK_RELEASE) ($(SDK_REPO))"; \
+	echo "Project is ready to build. Run 'make -j12' to compile."; \
+	echo "=========================================================="
 
 .PHONY: all pkg self eboot shaders install clean clean-ext clean-all distclean prepare makever build-%
 
@@ -1068,8 +1065,3 @@ $(BUILDDIR)/stamps/%.stamp: build-%
 
 build-%:
 	${MAKE} -f ${C}/ext/$*.mk build
-
-include support/mklicense.mk
-
-license: ${BUILDDIR}/LICENSE
-licensepdf: ${BUILDDIR}/LICENSE.pdf

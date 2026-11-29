@@ -476,11 +476,15 @@ ps3_early_init(int argc, char **argv)
 static void
 preload_fonts(void)
 {
+  /* Load Sony system fonts at runtime from /dev_flash without redistributing them */
+  freetype_load_default_font("file:///dev_flash/data/font/SCE-PS3-RD-R-LATIN2.TTF", 0);
   freetype_load_default_font("file:///dev_flash/data/font/SCE-PS3-VR-R-LATIN2.TTF", 100);
   freetype_load_default_font("file:///dev_flash/data/font/SCE-PS3-NR-R-JPN.TTF", 101);
-  freetype_load_default_font("file:///dev_flash/data/font/SCE-PS3-YG-R-KOR.TTF", 102);
-  freetype_load_default_font("file:///dev_flash/data/font/SCE-PS3-DH-R-CGB.TTF", 103);
-  freetype_load_default_font("file:///dev_flash/data/font/SCE-PS3-CP-R-KANA.TTF",104);
+  /* Priority 102 is reserved for bundled NotoSansArabic-Regular.ttf so Arabic
+     glyphs resolve consistently before SCE-PS3-DH-R-CGB.TTF. */
+  freetype_load_default_font("file:///dev_flash/data/font/SCE-PS3-YG-R-KOR.TTF", 103);
+  freetype_load_default_font("file:///dev_flash/data/font/SCE-PS3-DH-R-CGB.TTF", 104);
+  freetype_load_default_font("file:///dev_flash/data/font/SCE-PS3-CP-R-KANA.TTF", 105);
 
 }
 
@@ -743,7 +747,10 @@ arch_pipe(int pipefd[2])
     return -1;
   }
 
-  listen(fd, 1);
+  if(listen(fd, 1)) {
+    close(fd);
+    return -1;
+  }
 
   if((pipefd[0] = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)) == -1) {
     close(fd);

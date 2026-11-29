@@ -1,3 +1,0 @@
-To load an example start showtime with -p <path to plugin>
-
-build.linux/showtime -p plugin_examples/music

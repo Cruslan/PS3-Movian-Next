@@ -34,12 +34,24 @@
 #include <sys/event_queue.h>
 
 #include <libavutil/avutil.h>
+#include <libavutil/channel_layout.h>
 #include <libavutil/audio_fifo.h>
 #include <libswresample/swresample.h>
 
 #include "main.h"
+#include "settings.h"
 #include "media/media.h"
 #include "audio2/audio.h"
+
+#define PS3_AUDIO_MODE_AUTO_71   0
+#define PS3_AUDIO_MODE_51        1
+#define PS3_AUDIO_MODE_STEREO    2
+
+#define PS3_SWIZZLE_71_SWAP      0
+#define PS3_SWIZZLE_71_BACK_ONLY 1
+#define PS3_SWIZZLE_51_FOLD      2
+
+static int ps3_speaker_mode = PS3_AUDIO_MODE_STEREO;
 
 /**
  * @brief PS3 Audio Decoder Context.
@@ -56,6 +68,9 @@ typedef struct decoder {
   int channels;
   int write_ptr;
   int audio_blocks;
+  int swizzle_mode;
+  int fold_has_both;
+  int fold_has_back_only;
 } decoder_t;
 
 #define INVALID_PORT 0xffffffff
@@ -136,19 +151,49 @@ ps3_audio_reconfig(audio_decoder_t *ad)
 
   /* Destroy existing active port before reallocating */
   ps3_audio_destroy_port(d);
+  d->write_ptr = -1;
 
   /* The Cell audio service fixed hardware rate and format: 48 kHz Float32 */
   ad->ad_out_sample_rate = 48000;
   ad->ad_out_sample_format = AV_SAMPLE_FMT_FLT;
 
-  /* Determine channel layout: 2 channels for stereo/mono, 8 channels for surround */
-  if(ad->ad_in_channel_layout == AV_CH_LAYOUT_MONO ||
+  /*
+   * Determine output channel layout:
+   * - Stereo mode (or mono/stereo inputs): downmix cleanly in libswresample to 2ch.
+   * - Surround 5.1 / 7.1: open PS3 AUDIO_PORT_8CH and route side/back/LFE channels
+   *   according to the configured speaker layout.
+   */
+  if(ps3_speaker_mode == PS3_AUDIO_MODE_STEREO ||
+     ad->ad_in_channel_layout == AV_CH_LAYOUT_MONO ||
      ad->ad_in_channel_layout == AV_CH_LAYOUT_STEREO) {
     ad->ad_out_channel_layout = AV_CH_LAYOUT_STEREO;
     d->channels = 2;
+    d->swizzle_mode = PS3_SWIZZLE_71_SWAP;
+    d->fold_has_both = 0;
+    d->fold_has_back_only = 0;
   } else {
+    uint64_t in_mask = (uint64_t)ad->ad_in_channel_layout;
+    int has_back = (in_mask & (AV_CH_BACK_LEFT | AV_CH_BACK_RIGHT | AV_CH_BACK_CENTER)) != 0;
+    int has_side = (in_mask & (AV_CH_SIDE_LEFT | AV_CH_SIDE_RIGHT)) != 0;
+
     d->channels = 8;
     ad->ad_out_channel_layout = AV_CH_LAYOUT_7POINT1;
+
+    if(ps3_speaker_mode == PS3_AUDIO_MODE_51) {
+      d->swizzle_mode = PS3_SWIZZLE_51_FOLD;
+      d->fold_has_both = (has_back && has_side);
+      d->fold_has_back_only = (has_back && !has_side);
+    } else {
+      d->fold_has_both = 0;
+      d->fold_has_back_only = 0;
+      /*
+       * Keep 5.1(back) rear channels in PS3 LS/RS (ch 4/5) instead of stranding
+       * them in 7.1-only LE/RE (ch 6/7) when side channels are absent.
+       */
+      d->swizzle_mode = (has_back && !has_side)
+        ? PS3_SWIZZLE_71_BACK_ONLY
+        : PS3_SWIZZLE_71_SWAP;
+    }
   }
 
   /* Configure PSL1GHT v2 audio port parameters */
@@ -200,6 +245,53 @@ ps3_audio_reconfig(audio_decoder_t *ad)
 /**
  *
  */
+/**
+ * @brief Processes an 8-channel 256-sample PS3 audio block in-place using AltiVec SIMD.
+ *
+ * Remaps FFmpeg 7.1 channel order [FL, FR, FC, LFE, BL, BR, SL, SR] into PS3 cellAudio
+ * order [FL, FR, FC, LFE, LS, RS, LE, RE], optionally folds 7.1/5.1(back) into 5.1,
+ * and applies master volume scaling.
+ */
+static void
+ps3_process_8ch_block(float *dst, vector float m, const decoder_t *d)
+{
+  const vector float z = vec_splats(0.0f);
+  const vector float inv_sqrt2 = vec_splats(0.70710678f);
+  const vector unsigned char perm_swap = {
+    0x8,0x9,0xa,0xb, 0xc,0xd,0xe,0xf,
+    0x0,0x1,0x2,0x3, 0x4,0x5,0x6,0x7
+  };
+  const vector unsigned int mask_hi64 = { 0, 0, 0xffffffffu, 0xffffffffu };
+
+  for(int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
+    vector float v1 = vec_ld(0,  dst);
+    vector float v2 = vec_ld(16, dst);
+
+    if(d->swizzle_mode == PS3_SWIZZLE_51_FOLD) {
+      if(d->fold_has_both) {
+        vector float v2s = vec_perm(v2, v2, perm_swap);
+        v2 = vec_madd(vec_add(v2, v2s), inv_sqrt2, z);
+      } else if(!d->fold_has_back_only) {
+        v2 = vec_perm(v2, v2, perm_swap);
+      }
+      v2 = vec_sel(v2, z, mask_hi64);
+    } else if(d->swizzle_mode == PS3_SWIZZLE_71_SWAP) {
+      v2 = vec_perm(v2, v2, perm_swap);
+    }
+
+    v1 = vec_madd(v1, m, z);
+    v2 = vec_madd(v2, m, z);
+
+    vec_st(v1, 0, dst);
+    vec_st(v2, 16, dst);
+    dst += 8;
+  }
+}
+
+
+/**
+ *
+ */
 static int
 ps3_audio_deliver(audio_decoder_t *ad, int samples, int64_t pts, int epoch)
 {
@@ -221,7 +313,7 @@ ps3_audio_deliver(audio_decoder_t *ad, int samples, int64_t pts, int epoch)
   if(d->write_ptr != -1)
     bi = d->write_ptr;
   else
-    bi = (current_block + 1) & 7;
+    bi = (current_block + 1) & (d->audio_blocks - 1);
 
   while(bi != current_block &&
         ad->ad_fifo != NULL &&
@@ -252,27 +344,7 @@ ps3_audio_deliver(audio_decoder_t *ad, int samples, int64_t pts, int epoch)
       break;
 
     case AV_CH_LAYOUT_7POINT1:
-      // Swap Side-channels with Rear-channels as the channel
-      // order differs between PS3 and libav
-
-      for(i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
-
-	vector float v1 = vec_ld(0,  dst);
-	vector float v2 = vec_ld(16, dst);
-	
-	v2 = vec_perm(v2, v2, (const vector unsigned char) {
-	    0x8,0x9,0xa,0xb,
-	      0xc,0xd,0xe,0xf,
-	      0x0,0x1,0x2,0x3,
-	      0x4,0x5,0x6,0x7});
-			  
-	v1 = vec_madd(v1, m, z);
-	v2 = vec_madd(v2, m, z);
-
-	vec_st(v1, 0, dst);
-	vec_st(v2, 16, dst);
-	dst += 8;
-      }
+      ps3_process_8ch_block(dst, m, d);
       break;
 
     default:
@@ -312,10 +384,22 @@ static audio_class_t ps3_audio_class = {
 };
 
 
+static void
+set_ps3_speaker_mode(void *opaque, const char *v)
+{
+  int mode = atoi(v);
+  if(mode < PS3_AUDIO_MODE_AUTO_71 || mode > PS3_AUDIO_MODE_STEREO)
+    mode = PS3_AUDIO_MODE_STEREO;
+  ps3_speaker_mode = mode;
+  atomic_inc(&audio_reconfig_serial);
+}
+
+
 /**
  * @brief Global PlayStation 3 audio driver subsystem initialization.
  *
- * Initializes the PSL1GHT v2 audio service and returns the driver class descriptor.
+ * Initializes the PSL1GHT v2 audio service, registers the PS3 speaker layout
+ * setting, and returns the driver class descriptor.
  *
  * @param asettings Audio driver properties structure.
  * @return audio_class_t* Pointer to the PS3 audio decoder class.
@@ -327,6 +411,21 @@ audio_driver_init(struct prop *asettings)
 {
   /* Initialize PSL1GHT audio subsystem */
   audioInit();
+
+  if(asettings != NULL) {
+    settings_create_separator(asettings, _p("PS3 audio output"));
+
+    setting_create(SETTING_MULTIOPT, asettings, SETTINGS_INITIAL_UPDATE,
+                   SETTING_TITLE_CSTR("Speaker configuration"),
+                   SETTING_VALUE("2"),
+                   SETTING_STORE("audio2", "ps3_speaker_mode"),
+                   SETTING_VALUE_ORIGIN("global"),
+                   SETTING_CALLBACK(set_ps3_speaker_mode, NULL),
+                   SETTING_OPTION_CSTR("2", "Stereo"),
+                   SETTING_OPTION_CSTR("1", "Surround 5.1"),
+                   SETTING_OPTION_CSTR("0", "Surround 7.1"),
+                   NULL);
+  }
 
   return &ps3_audio_class;
 }

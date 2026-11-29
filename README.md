@@ -1,7 +1,7 @@
 # Movian Next (PlayStation 3 Modern Edition)
 
 [![Platform](https://img.shields.io/badge/Platform-PlayStation%203-blue.svg)](https://en.wikipedia.org/wiki/PlayStation_3)
-[![SDK](https://img.shields.io/badge/SDK-PSL1GHT%20v2-green.svg)](https://github.com/ps3dev/ps3dev)
+[![SDK](https://img.shields.io/badge/SDK-PSL1GHT%20v2-green.svg)](https://github.com/Cruslan/ps3dev)
 [![Toolchain](https://img.shields.io/badge/Toolchain-PPU%20GCC%2013.2.0%20%2F%207.2.0-orange.svg)](https://github.com/ps3dev/ps3toolchain)
 [![Architecture](https://img.shields.io/badge/Architecture-Cell%20B.E.%20%2B%20RSX-lightgrey.svg)](https://en.wikipedia.org/wiki/Cell_(processor))
 [![Optimization](https://img.shields.io/badge/Optimization--mcpu%3Dcell%20--O2%20--flto-brightgreen.svg)](#compiler-optimization--performance-profile)
@@ -19,7 +19,7 @@ Originally designed and architected by **Andreas Öman (Lonelycoder AB)**, Movia
 
 ### 1. Monolithic Single-Stage Build Pipeline & Hermetic SDK
 * **Monolithic Build Architecture:** Inspired by modern PS3 projects such as `PS3-Moonlight`, the multi-stage build system has been unified into a single standalone [Makefile](Makefile). Legacy configure scripts (`configure`, `configure.ps3`, `support/configure.inc`, `config.default`), external `.zip` archives, and trampoline binaries (`eboot.c`, `ziptail.c`) have been completely eliminated.
-* **Hermetic Local SDK (`make prepare`):** The build system automatically detects and links against a local `./ps3dev` SDK or system toolchains. Developers can bootstrap the official nightly PSL1GHT v2 SDK and PPU GCC compiler suite with a single `make prepare` command, requiring zero root privileges.
+* **Hermetic Local SDK (`make prepare`):** The build system automatically detects and links against a local `./ps3dev` SDK or system toolchains. Developers can bootstrap the prebuilt, patched PSL1GHT v2 SDK and PPU GCC compiler suite from [Cruslan/ps3dev](https://github.com/Cruslan/ps3dev) (`nightly-2026-11-05`) with a single `make prepare` command, requiring zero root privileges.
 * **Embedded In-Memory Bundles:** Shaders, flat skins, FreeType fonts, vector SVG icons, ECMAScript runtimes, and internationalization catalogs are compiled directly into the binary `.rodata` section via `support/mkbundle` and `bundle.o`. Resource queries resolve instantly via the `bundle://` virtual filesystem with zero disk lookup latency and zero ZIP overhead.
 * **Streamlined Binary Footprint:** Monolithic executable linking coupled with symbol stripping, Link-Time Optimization (`-flto`), and NPDRM encryption packages the entire application into a lean ~7.6 MB standalone distribution.
 
@@ -165,7 +165,7 @@ Movian Next features a single-command SDK bootstrap and compilation workflow:
 git clone https://github.com/Cruslan/PS3-Movian-Next.git
 cd PS3-Movian-Next
 
-# 2. Bootstrap the hermetic PSL1GHT v2 SDK (installs into ./ps3dev if no system SDK is found)
+# 2. Bootstrap the patched PSL1GHT v2 SDK from Cruslan/ps3dev (nightly-2026-11-05) into ./ps3dev
 make prepare
 
 # 3. Build the complete application and PS3 packages
@@ -179,8 +179,7 @@ Upon successful completion, all build artifacts are generated inside `build/`:
 | Output File | Description | Target Deployment |
 | :--- | :--- | :--- |
 | `build/pkg/USRDIR/EBOOT.BIN` | Standalone stripped, relocated & NPDRM signed executable | RPCS3 `dev_hdd0` / USB testing |
-| `build/movian-next.pkg` | Standard Retail / HEN installable package | PS3 Package Manager (Retail / HEN) |
-| `build/movian-next_geohot.pkg` | Geohot-signed Custom Firmware package | PS3 Custom Firmware (Evilnat, Rebug, Cobra) |
+| `build/movian-next-<TIMESTAMP>.pkg` | Standard CFW / PS3HEN / RPCS3 installable package | PS3 Package Manager (CFW / HEN / RPCS3) |
 | `build/PARAM.SFO` | Generated application parameter file (`HTSS00004`) | Package metadata descriptor |
 
 ---
@@ -200,7 +199,7 @@ The monolithic build system provides intuitive multi-tier maintenance and clean 
 | `make clean-ext` | Cleans compiled third-party dependencies inside `build/ext/` and `build/ffmpeg/`. |
 | `make clean-all` | Combines `clean` and `clean-ext` for a complete application rebuild. |
 | `make distclean` | Safely purges the entire `build/` directory tree for a 100% clean slate. |
-| `make prepare` | Downloads and unpacks the official nightly PSL1GHT SDK into `./ps3dev`. |
+| `make prepare` | Downloads and unpacks the patched PSL1GHT SDK from [Cruslan/ps3dev](https://github.com/Cruslan/ps3dev) (`nightly-2026-11-05`) into `./ps3dev` (preserves existing `./ps3dev` directory or symlink). |
 
 ---
 
@@ -217,7 +216,7 @@ cp build/pkg/USRDIR/EBOOT.BIN ~/.config/rpcs3/dev_hdd0/game/HTSS00004/USRDIR/
 Alternatively, drag and drop `build/movian-next.pkg` directly into the RPCS3 main window.
 
 ### 2. Physical PlayStation 3 Hardware (CFW & PS3HEN)
-1. Copy `movian-next.pkg` (or `movian-next_geohot.pkg` for CFW systems) to the root directory of a FAT32 or exFAT USB flash drive.
+1. Copy `movian-next-<TIMESTAMP>.pkg` to the root directory of a FAT32 or exFAT USB flash drive.
 2. Insert the USB drive into your PS3 (the port closest to the Blu-ray drive is recommended).
 3. On the PS3 XMB menu, navigate to **Game > Package Manager > Install Package Files > Standard**.
 4. Select `Movian Next` to install. Once installation finishes, the player will appear directly under the **Game** column.
@@ -282,3 +281,6 @@ movian/
 ## License
 
 Movian Next is distributed under the terms of the **GNU General Public License Version 3 (GPLv3)**. For full licensing terms and conditions, please consult the [LICENSE](LICENSE) file.
+
+Bundled font assets retain their respective original licenses:
+* **Noto Sans Arabic (`res/fonts/noto/NotoSansArabic-Regular.ttf`):** Copyright 2022 The Noto Project Authors ([notofonts/arabic](https://github.com/notofonts/arabic)), licensed separately under the **SIL Open Font License, Version 1.1** ([licenses/noto-arabic-ofl.txt](licenses/noto-arabic-ofl.txt) and embedded at `bundle://res/fonts/noto/OFL.txt`).

@@ -530,15 +530,16 @@ spu_repaint(glw_video_t *gv, dvdspu_t *d)
 
 #if ENABLE_DVD
   video_decoder_t *vd = gv->gv_vd;
-  int hi_palette[4];
-  int hi_alpha[4];
-  dvdnav_highlight_area_t ha;
+  int hi_palette[4] = {0};
+  int hi_alpha[4] = {0};
+  dvdnav_highlight_area_t ha = {0};
   pci_t *pci = &vd->vd_pci;
+  int have_hli = pci->hli.hl_gi.hli_ss &&
+    dvdnav_get_highlight_area(pci, vd->vd_spu_curbut, 0, &ha)
+    == DVDNAV_STATUS_OK;
   gv->gv_spu_in_menu = pci->hli.hl_gi.hli_ss;
 
-  if(pci->hli.hl_gi.hli_ss &&
-     dvdnav_get_highlight_area(pci, vd->vd_spu_curbut, 0, &ha)
-     == DVDNAV_STATUS_OK) {
+  if(have_hli) {
 
     hi_alpha[0] = (ha.palette >>  0) & 0xf;
     hi_alpha[1] = (ha.palette >>  4) & 0xf;
@@ -549,12 +550,12 @@ spu_repaint(glw_video_t *gv, dvdspu_t *d)
     hi_palette[1] = (ha.palette >> 20) & 0xf;
     hi_palette[2] = (ha.palette >> 24) & 0xf;
     hi_palette[3] = (ha.palette >> 28) & 0xf;
-  }
 
-  ha.sx -= d->d_x1;
-  ha.ex -= d->d_x1;
-  ha.sy -= d->d_y1;
-  ha.ey -= d->d_y1;
+    ha.sx -= d->d_x1;
+    ha.ex -= d->d_x1;
+    ha.sy -= d->d_y1;
+    ha.ey -= d->d_y1;
+  }
 #endif
 
   pixmap_t *pm = pixmap_create(width, height, PIXMAP_BGR32, 0);
@@ -567,7 +568,7 @@ spu_repaint(glw_video_t *gv, dvdspu_t *d)
       i = buf[0];
 
 #if ENABLE_DVD
-      if(pci->hli.hl_gi.hli_ss &&
+      if(have_hli &&
 	 x >= ha.sx && y >= ha.sy && x <= ha.ex && y <= ha.ey) {
 
 	if(hi_alpha[i] == 0) {

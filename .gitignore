@@ -5,7 +5,6 @@ config.default
 *~
 ps3support
 wiisupport
-support/traceprint/traceprint
 core*
 glwthemes/test/
 ext/sqlite/sqlite3

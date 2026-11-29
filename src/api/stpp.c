@@ -780,6 +780,9 @@ stpp_binary_event(prop_t *p, event_type_t event,
       int x = 0;
 
       decode_string_vector(&strvec, data, len);
+      /* decode_string_vector leaves strvec NULL when the vector is empty */
+      if(strvec == NULL)
+        break;
       while(strvec[x] != NULL)
         x++;
 

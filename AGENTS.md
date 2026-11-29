@@ -1821,6 +1821,69 @@ Transitioning from GCC 7.2.0 to GCC 13.2.0 with `-Wall -Werror` required resolvi
 * **`movian-next_geohot.pkg`** (7.7 MB): `3b9a8d132554e03fca1cf3a1a548c8ee790d5d280a751828ce7923378f590986`
 * **`EBOOT.BIN`** (7.7 MB): `eb4d9510fc094317e7e7cd4a672b2cf985c96acd7f9666afea3da13341a99b96`
 
+---
 
+## 66. Patched SDK Provisioning Alignment (`Cruslan/ps3dev` `nightly-2026-11-05`) (Completed)
+
+### 1. Changes
+* Updated [Makefile](Makefile) SDK provisioning variables from upstream `ps3dev/ps3dev` (`nightly-2026-07-26`) to `SDK_REPO := Cruslan/ps3dev` and `SDK_RELEASE := nightly-2026-11-05`, matching `PS3-Moonlight`.
+* Hardened the `prepare` target in [Makefile](Makefile) to preserve an existing `./ps3dev` directory or symlink, show curl progress (`--progress-bar`), and safely trash partial downloads/archives on failure via `gio trash`.
+* Updated [README.md](README.md) SDK badge and `make prepare` documentation to reference `Cruslan/ps3dev` (`nightly-2026-11-05`).
+* Added `TIMESTAMP := $(shell date +%Y%m%d_%H%M%S)` in [Makefile](Makefile) to output a single timestamped package `movian-next-$(TIMESTAMP).pkg` matching `PS3-Moonlight`, removed the redundant `GEOHOT_PKG` / `package_finalize` target, and included `$(BUILDDIR)/$(PKGNAME)-*` in `CLEAN_TARGETS`.
+
+---
+
+## 67. PS3 5.1/7.1 Surround Channel Routing & LFE Downmix Enhancement (Completed)
+
+### 1. Root Cause Analysis
+* `src/arch/ps3/ps3_audio.c` unconditionally opened an 8-channel `AUDIO_PORT_8CH` port for all non-stereo inputs and swapped `[BL, BR, SL, SR]` via `vec_perm`, which stranded `5.1(back)` rear channels in 7.1-only `LE/RE` (ch 6/7) while leaving `LS/RS` (ch 4/5) silent, and did not fold 7.1 back+side channels when outputting to 5.1 setups.
+* FFmpeg `libswresample` defaults `lfe_mix_level` to `0.0`, dropping the `.1` LFE channel during stereo downmixing, and RPCS3/GameOS internal downmixers similarly drop LFE when playing 8ch audio on 2ch stereo devices.
+
+### 2. Architectural Changes
+* **[src/audio2/audio.h](src/audio2/audio.h) & [src/audio2/audio.c](src/audio2/audio.c):** Added `audio_reconfig_serial` live reconfiguration tracking and configured `lfe_mix_level = 0.5` (`~ -9 dB` per L/R channel via `M_SQRT1_2`, matching standard media player stereo downmix fallback) alongside default `0.707` center/surround weights before `swr_init()`.
+* **[src/arch/ps3/ps3_audio.c](src/arch/ps3/ps3_audio.c):** Added a single clean `Speaker configuration` selector (`Stereo` default, `Surround 5.1`, `Surround 7.1`) under `PS3 audio output`. Implemented AltiVec `ps3_process_8ch_block()` handling `5.1(back)` preservation and 7.1-to-5.1 surround folding (`0.707 * (BL+SL)`). Defaulting to `Stereo` guarantees 5.1/7.1 rear and LFE channels work out of the box on standard stereo TVs, headphones, and RPCS3 while passing 2.0 stereo content through 1:1.
+
+---
+
+## 68. Zero-Dependency Arabic Contextual Shaping, Unicode BiDi & Bundled Font Fallback (Completed)
+
+### 1. Root Cause Analysis
+* `src/text/parser.c` and `src/text/freetype.c` emitted raw `U+06xx` codepoints strictly left-to-right without contextual shaping or BiDi visual reordering, causing Arabic subtitles (`.srt`, `mov_text`, `ASS` via `VO_TEXT`) to render reversed and disconnected.
+* PS3's built-in `SCE-PS3-DH-R-CGB.TTF` (`DFHeiW5-A`) contains only nominal `U+06xx` codepoints and lacks `U+FE70–U+FEFF` (`Arabic Presentation Forms-B`), while `portlibs` has no `libfribidi` or `libharfbuzz`.
+
+### 2. Architectural Changes
+* **[src/text/bidi.h](src/text/bidi.h) & [src/text/bidi.c](src/text/bidi.c):** Implemented a zero-dependency C module providing:
+  - `text_has_rtl_or_arabic()` fast-path check so pure LTR text incurs zero allocations and zero overhead.
+  - `text_arabic_shape()` logical-order contextual joining (`isolated`, `final`, `initial`, `medial`) across `U+0621–U+064A`, Persian/Urdu/Kurdish extensions, `ZWJ`/`ZWNJ`, transparent combining marks, and mandatory `Lam-Alif` ligatures (`U+FEF5–U+FEFC`).
+  - `text_bidi_base_dir()` and `text_bidi_reorder_indices()` implementing Unicode UAX #9 (`P2/P3`, `W1–W7`, `N0` paired brackets, `N1–N2`, `I1–I2`, `L1–L4`) with bracket mirroring and combining mark attachment after base glyphs.
+* **[src/text/freetype.c](src/text/freetype.c):** Wired `text_arabic_shape()` prior to glyph lookup/wrapping in `text_render0()`, `text_bidi_base_dir()` per logical paragraph, and `reorder_line_bidi()` per wrapped visual line (recomputing kerning and line width, and resolving `TR_ALIGN_AUTO` to `TR_ALIGN_RIGHT` for RTL lines).
+* **[res/fonts/noto/NotoSansArabic-Regular.ttf](res/fonts/noto/NotoSansArabic-Regular.ttf), [res/fonts/noto/OFL.txt](res/fonts/noto/OFL.txt), [licenses/noto-arabic-ofl.txt](licenses/noto-arabic-ofl.txt) & [src/arch/ps3/ps3_main.c](src/arch/ps3/ps3_main.c):** Bundled `NotoSansArabic-Regular.ttf` (230 KB, SIL OFL 1.1) alongside its full `OFL.txt` license text via `res/fonts` at priority `102` (after `LATIN2`/`JPN`, before `SCE-PS3-DH-R-CGB.TTF` moved to `104`), and archived `licenses/noto-arabic-ofl.txt` with `README.md` attribution.
+* **[Makefile](Makefile):** Added `src/text/bidi.c` to `SRCS-$(CONFIG_LIBFREETYPE)`.
+
+### 3. Verification
+* Host unit tests (`test_bidi`) verified Arabic contextual forms, `Lam-Alif` ligatures, mixed RTL/LTR numbers, and bracket mirroring; host FreeType render test verified visual glyph joining and harakat placement.
+* Full PS3 build (`make -j12`) compiled cleanly with 0 errors and 0 warnings in modified files, embedding `NotoSansArabic-Regular.ttf` into `build/movian.elf`, `build/pkg/USRDIR/EBOOT.BIN`, and `build/movian-next-*.pkg`.
+
+---
+
+## 69. Dead External Library & Legacy Asset Purge (Completed)
+
+### 1. Removed Unused External Libraries & Submodules
+* Removed retired `ext/libav` (43 MB) and `ext/libav.mk` (superseded by `ext/ffmpeg` / FFmpeg 9.0), unregistered from git index and `.gitmodules`.
+* Removed uninitialized `ext/vmir` submodule, `CONFIG_VMIR` rules in [Makefile](Makefile), and `nativeplugin/` directory.
+* Removed unused `ext/video/` (`yadif.c`), `ext/trex/`, `ext/bspatch/` (`ENABLE_BSPATCH 0` / `CONFIG_UPGRADE := no`), and unused files under `ext/minilibs/` (retaining only `regexp.c` and `regexp.h`).
+* Removed dead top-level/support artifacts (`guresources/`, `plugin_examples/`, `support/traceprint/`, `support/mklicense.mk`), stale `.gitmodules` entry `ios/freetype2-ios`, and obsolete `build/libav`, `build/ffmpeg_test`, `build/zipbundles` directories.
+
+### 2. Build Verification
+* Verified clean compilation (`make clean && make -j$(nproc) all`) with 0 errors, confirming none of the removed libraries or legacy assets are required by the PlayStation 3 build.
+
+---
+
+## 70. Runtime Sony System Font Primaries & Bundled Font Consolidation (Completed)
+
+### 1. Changes
+* Removed bundled `res/fonts/liberation/LiberationSans-Regular.ttf` (GPLv2 + Font Exception) and `res/fonts/UbuntuMono-Regular.ttf` (Ubuntu Font Licence 1.0), plus obsolete `licenses/bspatch.txt`.
+* Updated `preload_fonts()` in [src/arch/ps3/ps3_main.c](src/arch/ps3/ps3_main.c) to load `file:///dev_flash/data/font/SCE-PS3-RD-R-LATIN2.TTF` at priority `0` directly from PS3 flash at runtime (with `SCE-PS3-VR-R-LATIN2.TTF` at `100`), removed the `LiberationSans` load from [src/text/freetype.c](src/text/freetype.c), and pointed [glwskins/flat/log.view](glwskins/flat/log.view) to `skin://fonts/RobotoCondensed-Regular.ttf`.
+* `NotoSansArabic-Regular.ttf` (`SIL OFL 1.1`, accompanied by `OFL.txt` and `licenses/noto-arabic-ofl.txt`) remains the sole font bundled under `res/fonts/`.
 
 

@@ -1280,8 +1280,9 @@ http_server_fini(void)
   uint8_t *closemsg = alloca(msglen + 2);
   wr16_be(closemsg, wserrcode);
 
+  /* closemsg reserves 2 bytes for wserrcode, so copy only msglen payload bytes */
   if(msg != NULL)
-    memcpy(closemsg + 2, rstr_get(msg), msglen + 2);
+    memcpy(closemsg + 2, rstr_get(msg), msglen);
 
   LIST_FOREACH(hc, &http_connections, hc_link) {
     if(hc->hc_state == HCS_WEBSOCKET) {

@@ -27,6 +27,7 @@
 
 extern float audio_master_volume;
 extern int   audio_master_mute;
+extern atomic_t audio_reconfig_serial;
 
 
 struct audio_decoder;
@@ -120,6 +121,7 @@ typedef struct audio_decoder {
 
   float ad_vol_scale;
   int ad_want_reconfig;
+  int ad_reconfig_serial;
 
   /**
    * Bitrate computation

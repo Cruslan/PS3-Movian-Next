@@ -521,6 +521,18 @@ recv_handshake(peer_t *p, htsbuf_queue_t *q)
 
 
 /**
+ * Lazily allocate the per-piece state array for a peer.
+ */
+static uint8_t *
+peer_ensure_piece_flags(peer_t *p, const torrent_t *to)
+{
+  if(p->p_piece_flags == NULL)
+    p->p_piece_flags = calloc(1, to->to_num_pieces);
+  return p->p_piece_flags;
+}
+
+
+/**
  *
  */
 static void
@@ -545,8 +557,8 @@ parse_bitfield(peer_t *p, const uint8_t *data, unsigned int len)
   if((to->to_num_pieces + 7) / 8 != len)
     return 1;
 
-  if(p->p_piece_flags == NULL)
-    p->p_piece_flags = calloc(1, to->to_num_pieces);
+  if(peer_ensure_piece_flags(p, to) == NULL)
+    return 1;
 
   p->p_num_pieces_have = 0;
   for(int i = 0; i < to->to_num_pieces; i++) {
@@ -575,6 +587,10 @@ recv_bitfield(peer_t *p, const uint8_t *data, unsigned int len)
 
     free(p->p_pending_bitfield);
     p->p_pending_bitfield = malloc(len);
+    if(p->p_pending_bitfield == NULL) {
+      p->p_pending_bitfield_size = 0;
+      return 0;
+    }
     memcpy(p->p_pending_bitfield, data, len);
     p->p_pending_bitfield_size = len;
     peer_trace(p, PEER_DBG_CONN, "Initial bitfield message stashed");
@@ -622,8 +638,8 @@ recv_have(peer_t *p, const uint8_t *data, unsigned int len)
     return 1;
   }
 
-  if(p->p_piece_flags == NULL)
-    p->p_piece_flags = calloc(1, to->to_num_pieces);
+  if(peer_ensure_piece_flags(p, to) == NULL)
+    return 1;
 
   peer_have_piece(p, pid);
 
@@ -647,8 +663,8 @@ recv_have_all(peer_t *p)
     return;
   }
 
-  if(p->p_piece_flags == NULL)
-    p->p_piece_flags = calloc(1, to->to_num_pieces);
+  if(peer_ensure_piece_flags(p, to) == NULL)
+    return;
 
   for(int i = 0; i < to->to_num_pieces; i++) {
     p->p_piece_flags[i] |= PIECE_HAVE;
@@ -797,8 +813,10 @@ recv_reject(peer_t *p, const uint8_t *buf, size_t len)
 
   torrent_t *to = p->p_torrent;
 
-  if(p->p_piece_flags == NULL)
-    p->p_piece_flags = calloc(1, to->to_num_pieces);
+  if(peer_ensure_piece_flags(p, to) == NULL) {
+    peer_destroy_request(tr);
+    return 1;
+  }
 
   p->p_piece_flags[tr->tr_piece] |= PIECE_REJECTED;
 
@@ -1417,11 +1435,7 @@ peer_activate_pending_data(torrent_t *to)
   for(p = LIST_FIRST(&to->to_running_peers); p != NULL; p = next) {
     next = LIST_NEXT(p, p_running_link);
 
-    if(p->p_pending_have_all) {
-
-      if(p->p_piece_flags == NULL)
-        p->p_piece_flags = calloc(1, to->to_num_pieces);
-
+    if(p->p_pending_have_all && peer_ensure_piece_flags(p, to) != NULL) {
       for(int i = 0; i < to->to_num_pieces; i++) {
         p->p_piece_flags[i] |= PIECE_HAVE;
       }
