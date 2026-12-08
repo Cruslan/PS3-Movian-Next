@@ -1886,4 +1886,34 @@ Transitioning from GCC 7.2.0 to GCC 13.2.0 with `-Wall -Werror` required resolvi
 * Updated `preload_fonts()` in [src/arch/ps3/ps3_main.c](src/arch/ps3/ps3_main.c) to load `file:///dev_flash/data/font/SCE-PS3-RD-R-LATIN2.TTF` at priority `0` directly from PS3 flash at runtime (with `SCE-PS3-VR-R-LATIN2.TTF` at `100`), removed the `LiberationSans` load from [src/text/freetype.c](src/text/freetype.c), and pointed [glwskins/flat/log.view](glwskins/flat/log.view) to `skin://fonts/RobotoCondensed-Regular.ttf`.
 * `NotoSansArabic-Regular.ttf` (`SIL OFL 1.1`, accompanied by `OFL.txt` and `licenses/noto-arabic-ofl.txt`) remains the sole font bundled under `res/fonts/`.
 
+---
+
+## 71. H.264 MKV Video Thumbnail Black-Frame & Multi-Track Recovery (Completed)
+
+### 1. Root Cause Analysis
+* **Solid-Black Frame Extraction at `sec = 0`:** Commit `b54bc34a0` forced `sec = -1` (`#cover`) thumbnail requests in [src/fileaccess/fa_imageloader.c](src/fileaccess/fa_imageloader.c) to seek to `sec = 0`. Episodes and movies opening on black fade-ins (`00:00:00`) decoded a valid solid-black frame (`Y <= 16`) and persisted it in `blobcache` with `INT32_MAX` TTL.
+* **Premature Packet-Cap Starvation on Multi-Track MKVs:** `fa_image_from_video2()` capped total demuxed packets across all streams at `50` and video packets at `25`, starving H.264 MKV files with multiple audio/ASS/PGS subtitle tracks or B-frame reorder depth before a picture could be emitted.
+* **Strategy & Cancellation Gaps:** `FA_LIBAV_OPEN_STRATEGY_THUMBNAIL` in [src/fileaccess/fa_libav.c](src/fileaccess/fa_libav.c) kept `fps_probe_size = 2` and `probesize = 131072`, while scroll-cancelled thumbnail requests wrote 60-second `0`-byte tombstones into `blobcache`.
+
+### 2. Architectural Changes
+* **[src/fileaccess/fa_imageloader.c](src/fileaccess/fa_imageloader.c):**
+  - Restored indexed non-zero initial seek for `sec == -1` (`5%` of duration clamped to `3..60s`, falling back to `0` for short/unknown durations), keeping 1-frame immediate keyframe acceptance.
+  - Added O(1) 16x16 luma sampler `frame_is_dark()` (supporting 8-bit and >8-bit planar/packed YUV) with a single deeper seek/advance retry when the initial keyframe is solid black.
+  - Extracted `decode_thumb_frame()`, raising limits to `400` total packets and `60` video packets, relaxing `AVDISCARD_NONREF` to `AVDISCARD_DEFAULT` after `12` video packets without output, and avoiding fatal aborts on corrupt cover attachments.
+  - Bumped `blobcache` domain from `"videothumb"` to `"videothumb2"` to invalidate stale cached black thumbnails, guarded `0`-byte tombstones against scroll cancellation, clamped fallback thumbnail dimensions, and marked decoded pixmaps `PIXMAP_OPAQUE`.
+* **[src/fileaccess/fa_libav.c](src/fileaccess/fa_libav.c):** Updated `FA_LIBAV_OPEN_STRATEGY_THUMBNAIL` to `fps_probe_size = 0` and `probesize = 262144` and added `"thumbnail"`/`"probe"` strategy trace labels.
+
+### 3. Build Verification
+* Verified clean compilation (`make -j$(nproc) all`) with zero warnings in modified files and packaged `build/movian-next-*.pkg` and `build/pkg/USRDIR/EBOOT.BIN`.
+
+---
+
+## 72. Video Thumbnail Error/Unsupported Exclamation Fallback Icon (Completed)
+
+### 1. Changes
+* Updated [glwskins/flat/items/rect/video.view](glwskins/flat/items/rect/video.view), [glwskins/flat/items/list/video.view](glwskins/flat/items/list/video.view), and [glwskins/flat/items/list/tvepisode.view](glwskins/flat/items/list/tvepisode.view) to bind `$view.thumbError = isError();` on the thumbnail `image` widget and display `skin://icons/ic_error_48px.svg` (`alpha: 0.7`) in the thumbnail slot only when loading enters `GLW_STATUS_ERROR`.
+* Keeps loading state clean without false flashing during queued thumbnail decoding, while clearly marking bypassed next-gen (`AV1`/`HEVC`/`VP9`/`VP8`) or unsupported/unreadable video items in both Grid and List views.
+
+
+
 

@@ -16,6 +16,15 @@ vbox({
     widget(image, {
       source: $self.metadata.icon ?? ($self.url + "#cover");
       style: "GridBackdrop";
+      $view.thumbError = isError();
+    });
+
+    widget(icon, {
+      filterConstraintY: true;
+      hidden: !$view.thumbError;
+      style: "GridItemIcon";
+      alpha: 0.7;
+      source: "skin://icons/ic_error_48px.svg";
     });
 
     widget(border, {

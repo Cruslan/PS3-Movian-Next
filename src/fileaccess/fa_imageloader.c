@@ -36,6 +36,8 @@
 #include <libavutil/imgutils.h>
 #include <libavformat/avformat.h>
 #include <libavutil/mathematics.h>
+#include <libavutil/pixdesc.h>
+#include <libavutil/intreadwrite.h>
 #endif
 #include "misc/callout.h"
 #include "misc/minmax.h"
@@ -507,7 +509,7 @@ write_thumb(const AVCodecContext *src, const AVFrame *sframe,
     if(r >= 0 && out->size > 0) {
       buf_t *b = buf_create_and_copy(out->size, out->data);
       if(b != NULL) {
-        blobcache_put(cacheid, "videothumb", b, INT32_MAX, NULL, mtime, 0);
+        blobcache_put(cacheid, "videothumb2", b, INT32_MAX, NULL, mtime, 0);
         buf_release(b);
       }
     }
@@ -528,7 +530,7 @@ thumb_from_buf(buf_t *buf, char *errbuf, size_t errlen,
   image_t *img = fa_imageloader_buf(buf, errbuf, errlen);
 
   if(img != NULL)
-    blobcache_put(cacheid, "videothumb", buf, INT32_MAX, NULL, mtime, 0);
+    blobcache_put(cacheid, "videothumb2", buf, INT32_MAX, NULL, mtime, 0);
 
   buf_release(buf);
   return img;
@@ -556,6 +558,187 @@ thumb_from_attachment(const char *url, int64_t offset, int size,
   return thumb_from_buf(buf, errbuf, errlen, cacheid, mtime);
 }
 
+
+/**
+ * Case-insensitive suffix check for attachment filenames.
+ */
+static int
+str_has_ci_suffix(const char *s, const char *suffix)
+{
+  if(s == NULL || suffix == NULL)
+    return 0;
+  size_t slen = strlen(s);
+  size_t xlen = strlen(suffix);
+  if(slen < xlen)
+    return 0;
+  return strcasecmp(s + slen - xlen, suffix) == 0;
+}
+
+/**
+ * Sample a 16x16 luma grid in O(1) time to detect solid-black or near-black
+ * fade-in frames without scanning the entire picture buffer.
+ *
+ * Returns non-zero if mean luma < 24 and dynamic range < 28 (normalized 8-bit).
+ */
+static int
+frame_is_dark(const AVFrame *frame)
+{
+  if(frame == NULL || frame->width <= 0 || frame->height <= 0)
+    return 0;
+
+  const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(frame->format);
+  if(desc == NULL || (desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_BITSTREAM)) ||
+     desc->nb_components < 1 || frame->data[0] == NULL || frame->linesize[0] <= 0)
+    return 0;
+
+  const int depth = desc->comp[0].depth;
+  const int shift = (depth > 8) ? (depth - 8) : 0;
+  const int is_be = !!(desc->flags & AV_PIX_FMT_FLAG_BE);
+  const int step = desc->comp[0].step;
+  const int offset = desc->comp[0].offset;
+  if(step <= 0)
+    return 0;
+
+  const int cols = 16;
+  const int rows = 16;
+  int64_t sum = 0;
+  int count = 0;
+  int min_y = 255;
+  int max_y = 0;
+
+  for(int r = 0; r < rows; r++) {
+    int y = (frame->height * (2 * r + 1)) / (2 * rows);
+    const uint8_t *row = frame->data[0] + y * frame->linesize[0] + offset;
+    for(int c = 0; c < cols; c++) {
+      int x = (frame->width * (2 * c + 1)) / (2 * cols);
+      int val;
+      if(depth <= 8) {
+        val = row[x * step];
+      } else {
+        const uint8_t *p = row + x * step;
+        uint16_t raw = is_be ? AV_RB16(p) : AV_RL16(p);
+        val = (raw >> shift) & 0xff;
+      }
+      sum += val;
+      if(val < min_y) min_y = val;
+      if(val > max_y) max_y = val;
+      count++;
+    }
+  }
+
+  if(count == 0)
+    return 0;
+
+  int mean = (int)(sum / count);
+  return (mean < 24 && (max_y - min_y) < 28);
+}
+
+/**
+ * Seek (when requested) and decode the first available video frame.
+ *
+ * Returns 1 if a frame was decoded into @frame, 0 if no frame was decoded,
+ * or -1 on cancellation or fatal read error (closing ifv_*).
+ */
+static int
+decode_thumb_frame(int do_seek, int64_t ts, int delayed_seek,
+                   AVFrame *frame, char *errbuf, size_t errlen,
+                   cancellable_t *c)
+{
+  AVPacket pkt;
+  int got_pic = 0;
+
+  if(do_seek && !delayed_seek) {
+    if(av_seek_frame(ifv_fctx, ifv_stream, ts, AVSEEK_FLAG_BACKWARD) < 0) {
+      if(ts > 0)
+        av_seek_frame(ifv_fctx, ifv_stream, 0, AVSEEK_FLAG_BACKWARD);
+    }
+  }
+
+  if(do_seek) {
+    avcodec_flush_buffers(ifv_ctx);
+  }
+  ifv_ctx->skip_frame = AVDISCARD_NONREF;
+
+  int i = 0;
+  int video_packets = 0;
+  while(1) {
+    int r;
+
+    i++;
+    /* Allow enough demuxed packets for multi-audio/multi-subtitle MKV clusters */
+    if(i >= 400) {
+      break;
+    }
+
+    r = av_read_frame(ifv_fctx, &pkt);
+
+    if(r == AVERROR(EAGAIN))
+      continue;
+
+    if(r == AVERROR_EOF)
+      break;
+
+    if(cancellable_is_cancelled(c)) {
+      snprintf(errbuf, errlen, "Cancelled");
+      av_packet_unref(&pkt);
+      return -1;
+    }
+
+    if(r != 0) {
+      ifv_close();
+      return -1;
+    }
+
+    if(pkt.stream_index != ifv_stream) {
+      av_packet_unref(&pkt);
+      continue;
+    }
+
+    video_packets++;
+    /* If non-ref skipping prevented output after 12 video packets, decode all frames */
+    if(video_packets >= 12 && ifv_ctx->skip_frame != AVDISCARD_DEFAULT) {
+      ifv_ctx->skip_frame = AVDISCARD_DEFAULT;
+    }
+
+    got_pic = 0;
+    if(avcodec_send_packet(ifv_ctx, &pkt) >= 0) {
+      if(avcodec_receive_frame(ifv_ctx, frame) == 0) {
+        got_pic = 1;
+      }
+    }
+    av_packet_unref(&pkt);
+
+    if(delayed_seek) {
+      delayed_seek = 0;
+      if(av_seek_frame(ifv_fctx, ifv_stream, ts, AVSEEK_FLAG_BACKWARD) < 0) {
+        if(ts > 0)
+          av_seek_frame(ifv_fctx, ifv_stream, 0, AVSEEK_FLAG_BACKWARD);
+      }
+      avcodec_flush_buffers(ifv_ctx);
+      continue;
+    }
+
+    if(got_pic) {
+      break;
+    }
+
+    if(video_packets >= 60) {
+      break;
+    }
+  }
+
+  /* Drain decoder in case keyframe was buffered pending reorder */
+  if(got_pic == 0 && ifv_ctx != NULL) {
+    if(avcodec_send_packet(ifv_ctx, NULL) >= 0) {
+      if(avcodec_receive_frame(ifv_ctx, frame) == 0) {
+        got_pic = 1;
+      }
+    }
+    avcodec_flush_buffers(ifv_ctx);
+  }
+
+  return got_pic;
+}
 
 /**
  *
@@ -609,11 +792,16 @@ fa_image_from_video2(const char *url, const image_meta_t *im,
           if(st->attached_pic.size > 0 && st->attached_pic.data != NULL) {
             buf_t *b = buf_create_and_copy(st->attached_pic.size,
                                            st->attached_pic.data);
-            fa_libav_close_format(fctx, 0);
-            return thumb_from_buf(b, errbuf, errlen, cacheid, mtime);
+            if(b != NULL) {
+              image_t *cover = thumb_from_buf(b, errbuf, errlen, cacheid, mtime);
+              if(cover != NULL) {
+                fa_libav_close_format(fctx, 0);
+                return cover;
+              }
+            }
           }
         }
-        if(vpar == NULL) {
+        if(vpar == NULL && !(st->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
           vstream = i;
           vpar = st->codecpar;
         }
@@ -622,14 +810,23 @@ fa_image_from_video2(const char *url, const image_meta_t *im,
       case AVMEDIA_TYPE_ATTACHMENT:
         mt = av_dict_get(st->metadata, "mimetype", NULL, AV_DICT_IGNORE_SUFFIX);
         AVDictionaryEntry *fn = av_dict_get(st->metadata, "filename", NULL, AV_DICT_IGNORE_SUFFIX);
-        int is_cover_img = (mt != NULL && (!strcmp(mt->value, "image/jpeg") || !strcmp(mt->value, "image/png"))) ||
-                           (fn != NULL && (strstr(fn->value, ".jpg") || strstr(fn->value, ".jpeg") || strstr(fn->value, ".png")));
+        int is_cover_img = (mt != NULL && (!strcasecmp(mt->value, "image/jpeg") ||
+                                          !strcasecmp(mt->value, "image/jpg") ||
+                                          !strcasecmp(mt->value, "image/png"))) ||
+                           (fn != NULL && (str_has_ci_suffix(fn->value, ".jpg") ||
+                                           str_has_ci_suffix(fn->value, ".jpeg") ||
+                                           str_has_ci_suffix(fn->value, ".png")));
         if(is_cover_img) {
           if(st->codecpar->extradata_size > 0 && st->codecpar->extradata != NULL) {
             buf_t *b = buf_create_and_copy(st->codecpar->extradata_size,
                                            st->codecpar->extradata);
-            fa_libav_close_format(fctx, 0);
-            return thumb_from_buf(b, errbuf, errlen, cacheid, mtime);
+            if(b != NULL) {
+              image_t *cover = thumb_from_buf(b, errbuf, errlen, cacheid, mtime);
+              if(cover != NULL) {
+                fa_libav_close_format(fctx, 0);
+                return cover;
+              }
+            }
           }
         }
         break;
@@ -694,108 +891,71 @@ fa_image_from_video2(const char *url, const image_meta_t *im,
     ifv_ctx = ctx;
   }
 
-  AVPacket pkt;
   AVFrame *frame = av_frame_alloc();
-  int got_pic = 0;
+  if(frame == NULL) {
+    snprintf(errbuf, errlen, "Out of memory");
+    return NULL;
+  }
 
   AVStream *st = ifv_fctx->streams[ifv_stream];
+  int duration_sec = 0;
+  if(ifv_fctx->duration != AV_NOPTS_VALUE && ifv_fctx->duration > 0) {
+    duration_sec = (int)(ifv_fctx->duration / 1000000LL);
+  }
 
-  if(sec == -1) {
-    /* Fast responsive UI thumbnailing: extract the initial keyframe at position 0.
-     * Avoids deep backward seeks that incur heavy disk/USB I/O latency. */
-    sec = 0;
+  int auto_thumb = (sec == -1);
+  if(auto_thumb) {
+    /* Seek past initial black fade-ins (5% of duration, clamped 3..60s).
+     * Because decode_thumb_frame accepts the first keyframe immediately,
+     * indexed seeking incurs only 1 seek + 1 frame decode. */
+    if(duration_sec > 4) {
+      sec = MAX(3, MIN(duration_sec / 20, 60));
+    } else {
+      sec = 0;
+    }
   }
 
   int64_t ts = av_rescale(sec, st->time_base.den, st->time_base.num);
-  int delayed_seek = 0;
+  int delayed_seek = (ifv_ctx->codec_id == AV_CODEC_ID_RV40 ||
+                      ifv_ctx->codec_id == AV_CODEC_ID_RV30);
 
-  if(ifv_ctx->codec_id == AV_CODEC_ID_RV40 ||
-     ifv_ctx->codec_id == AV_CODEC_ID_RV30) {
-    delayed_seek = 1;
-  } else {
-    if(sec > 0) {
-      if(av_seek_frame(ifv_fctx, ifv_stream, ts, AVSEEK_FLAG_BACKWARD) < 0) {
-        av_seek_frame(ifv_fctx, ifv_stream, 0, AVSEEK_FLAG_BACKWARD);
+  int got_pic = decode_thumb_frame(1, ts, delayed_seek, frame, errbuf, errlen, c);
+
+  /* If the initial keyframe is solid black (fade-in / transition), try one deeper
+   * position and adopt it if non-dark; keep the original frame if retry fails. */
+  if(got_pic == 1 && auto_thumb && !delayed_seek &&
+     ifv_ctx != NULL && ifv_fctx != NULL && frame_is_dark(frame) &&
+     !cancellable_is_cancelled(c)) {
+    AVFrame *fallback = av_frame_alloc();
+    if(fallback != NULL) {
+      av_frame_move_ref(fallback, frame);
+
+      int retry_ok = 0;
+      if(duration_sec > 20) {
+        int sec2 = MIN(MAX(sec + 15, duration_sec / 6), 180);
+        if(sec2 > sec) {
+          int64_t ts2 = av_rescale(sec2, st->time_base.den, st->time_base.num);
+          retry_ok = decode_thumb_frame(1, ts2, 0, frame, errbuf, errlen, c);
+        }
+      } else if(duration_sec > 4 && sec + 2 < duration_sec) {
+        int sec2 = MIN(sec + 3, duration_sec - 1);
+        int64_t ts2 = av_rescale(sec2, st->time_base.den, st->time_base.num);
+        retry_ok = decode_thumb_frame(1, ts2, 0, frame, errbuf, errlen, c);
+      } else {
+        /* Unknown duration: advance to a later keyframe without rewinding */
+        retry_ok = decode_thumb_frame(0, 0, 0, frame, errbuf, errlen, c);
       }
-    } else {
-      av_seek_frame(ifv_fctx, ifv_stream, 0, AVSEEK_FLAG_BACKWARD);
+
+      if(retry_ok != 1 || frame_is_dark(frame)) {
+        av_frame_unref(frame);
+        av_frame_move_ref(frame, fallback);
+      }
+      av_frame_free(&fallback);
     }
   }
 
-  avcodec_flush_buffers(ifv_ctx);
-  ifv_ctx->skip_frame = AVDISCARD_NONREF;
-
-  int i = 0;
-  int video_packets = 0;
-  while(1) {
-    int r;
-
-    i++;
-    if(i >= 50) {
-      break;
-    }
-
-    r = av_read_frame(ifv_fctx, &pkt);
-
-    if(r == AVERROR(EAGAIN))
-      continue;
-
-    if(r == AVERROR_EOF)
-      break;
-
-    if(cancellable_is_cancelled(c)) {
-      snprintf(errbuf, errlen, "Cancelled");
-      av_packet_unref(&pkt);
-      break;
-    }
-
-    if(r != 0) {
-      ifv_close();
-      break;
-    }
-
-    if(pkt.stream_index != ifv_stream) {
-      av_packet_unref(&pkt);
-      continue;
-    }
-
-    video_packets++;
-
+  if(got_pic < 0)
     got_pic = 0;
-    if(avcodec_send_packet(ifv_ctx, &pkt) >= 0) {
-      if(avcodec_receive_frame(ifv_ctx, frame) == 0) {
-        got_pic = 1;
-      }
-    }
-    av_packet_unref(&pkt);
-
-    if(delayed_seek) {
-      delayed_seek = 0;
-      if(av_seek_frame(ifv_fctx, ifv_stream, ts, AVSEEK_FLAG_BACKWARD) < 0) {
-        av_seek_frame(ifv_fctx, ifv_stream, 0, AVSEEK_FLAG_BACKWARD);
-      }
-      continue;
-    }
-
-    if(got_pic) {
-      break;
-    }
-
-    /* Fast UI guard: limit scanned video packets to 25 to preserve 60 FPS responsiveness */
-    if(video_packets >= 25) {
-      break;
-    }
-  }
-
-  /* Drain decoder in case keyframe was buffered pending reorder */
-  if(got_pic == 0 && ifv_ctx != NULL) {
-    if(avcodec_send_packet(ifv_ctx, NULL) >= 0) {
-      if(avcodec_receive_frame(ifv_ctx, frame) == 0) {
-        got_pic = 1;
-      }
-    }
-    avcodec_flush_buffers(ifv_ctx);
-  }
 
   int vid_w = (frame && frame->width > 0) ? frame->width : (ifv_ctx ? ifv_ctx->width : 0);
   int vid_h = (frame && frame->height > 0) ? frame->height : (ifv_ctx ? ifv_ctx->height : 0);
@@ -809,13 +969,13 @@ fa_image_from_video2(const char *url, const image_meta_t *im,
       h = im->im_req_height;
     } else if(im->im_req_width != -1) {
       w = im->im_req_width;
-      h = im->im_req_width * vid_h / vid_w;
+      h = MAX(1, im->im_req_width * vid_h / vid_w);
     } else if(im->im_req_height != -1) {
-      w = im->im_req_height * vid_w / vid_h;
+      w = MAX(1, im->im_req_height * vid_w / vid_h);
       h = im->im_req_height;
     } else {
-      w = im->im_req_width;
-      h = im->im_req_height;
+      w = MIN(vid_w, 320);
+      h = MAX(1, w * vid_h / vid_w);
     }
 
     pixmap_t *pm = pixmap_create(w, h, PIXMAP_BGR32, 0);
@@ -826,6 +986,7 @@ fa_image_from_video2(const char *url, const image_meta_t *im,
       av_frame_free(&frame);
       return NULL;
     }
+    pm->pm_flags |= PIXMAP_OPAQUE;
 
     struct SwsContext *sws;
     sws = sws_getContext(vid_w, vid_h, vid_fmt,
@@ -922,7 +1083,7 @@ fa_image_from_video(const char *url0, const image_meta_t *im,
   }
 
   snprintf(cacheid, sizeof(cacheid), "%s-%s", url0, siz);
-  buf_t *b = blobcache_get(cacheid, "videothumb", 0, 0, NULL, &mtime);
+  buf_t *b = blobcache_get(cacheid, "videothumb2", 0, 0, NULL, &mtime);
   if(b != NULL && mtime == stattime) {
     if(b->b_size > 0) {
       img = image_coded_create_from_buf(b, IMAGE_JPEG);
@@ -943,12 +1104,12 @@ fa_image_from_video(const char *url0, const image_meta_t *im,
   hts_mutex_lock(&image_from_video_mutex[1]);
   img = fa_image_from_video2(url, im, cacheid, errbuf, errlen,
                              secs, stattime, c);
-  if(img == NULL) {
+  if(img == NULL && !cancellable_is_cancelled(c)) {
     /* Cache a transient 0-byte tombstone (60s TTL) so repeated immediate draws don't re-trigger disk I/O,
-     * but without permanently bricking thumbnails across sessions */
+     * but without permanently bricking thumbnails across sessions or scroll cancellations */
     buf_t *tombstone = buf_create(0);
     if(tombstone != NULL) {
-      blobcache_put(cacheid, "videothumb", tombstone, 60, NULL, stattime, 0);
+      blobcache_put(cacheid, "videothumb2", tombstone, 60, NULL, stattime, 0);
       buf_release(tombstone);
     }
   }

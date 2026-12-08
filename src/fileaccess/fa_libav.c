@@ -235,6 +235,8 @@ fa_libav_open_format(AVIOContext *avio, const char *url,
         strategy == FA_LIBAV_OPEN_STRATEGY_AUDIO ? "audio" :
         strategy == FA_LIBAV_OPEN_STRATEGY_VIDEO_NON_SEEKABLE ? "video-ns" :
         strategy == FA_LIBAV_OPEN_STRATEGY_VIDEO_SEEKABLE ? "video-seekable" :
+        strategy == FA_LIBAV_OPEN_STRATEGY_THUMBNAIL ? "thumbnail" :
+        strategy == FA_LIBAV_OPEN_STRATEGY_PROBE ? "probe" :
         "???");
 
 
@@ -276,9 +278,9 @@ fa_libav_open_format(AVIOContext *avio, const char *url,
     fctx->probesize = 524288;
     break;
   case FA_LIBAV_OPEN_STRATEGY_THUMBNAIL:
-    fctx->fps_probe_size = 2;
+    fctx->fps_probe_size = 0;
     fctx->max_analyze_duration = 500000;
-    fctx->probesize = 131072;
+    fctx->probesize = 262144;
     break;
   case FA_LIBAV_OPEN_STRATEGY_PROBE:
     fctx->fps_probe_size = 0;

@@ -15,10 +15,27 @@ widget(container_z, {
   widget(container_x, {
     style: "ListItem";
 
-    widget(image, {
-      style: "ListItemIcon";
+    widget(container_z, {
+      width: 3.5em;
+      align: center;
+      margin: [0,1,0,1];
+
+      widget(image, {
+        size: 1.5em;
+        width: 3.5em;
+        align: center;
 //      source: "skin://icons/ic_movie_48px.svg";
-      source: $self.metadata.icon ?? ($self.url + "#cover");
+        source: $self.metadata.icon ?? ($self.url + "#cover");
+        $view.thumbError = isError();
+      });
+
+      widget(icon, {
+        hidden: !$view.thumbError;
+        size: 1.5em;
+        align: center;
+        alpha: 0.7;
+        source: "skin://icons/ic_error_48px.svg";
+      });
     });
 
     widget(container_y, {
