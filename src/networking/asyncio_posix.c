@@ -760,7 +760,6 @@ asyncio_tcp_accept(asyncio_fd_t *af, void *opaque, int events, int error)
   int fd, val;
 
   fd = accept(af->af_fd, (struct sockaddr *)&si, &sl);
-  net_change_nonblocking(fd, 0);
 
   if(fd == -1) {
     TRACE(TRACE_ERROR, "TCP", "%s: Accept error: %s",
@@ -768,6 +767,8 @@ asyncio_tcp_accept(asyncio_fd_t *af, void *opaque, int events, int error)
     sleep(1);
     return 0;
   }
+
+  net_change_nonblocking(fd, 0);
 
   val = 1;
   setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &val, sizeof(val));

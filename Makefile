@@ -145,7 +145,7 @@ SQLITE_CFLAGS_cfg += -DSQLITE_OS_OTHER=1 -DSQLITE_DEFAULT_LOCKING_MODE=1 -DSQLIT
 
 LDFLAGS_cfg += -Wl,--allow-multiple-definition -lvdec \
 		-L$(PS3DEV)/ppu/lib -L$(PS3DEV)/portlibs/ppu/lib \
-		-lrsx -lgcm_sys -laudio -lsysutil -lio -lnet -lnetctl -lsysmodule \
+		-lsmb2 -lrsx -lgcm_sys -laudio -lsysutil -lio -lnet -lnetctl -lsysmodule \
 		-lfreetype -lrt -lsysbase -llv2 -lm \
 		-L$(BUILDDIR)/inst/lib -lswresample -lswscale -lavformat -lavcodec -lavutil -lz -lm \
 		-lpthread -lrt -lsysbase -llv2 -lm
@@ -350,7 +350,7 @@ SRCS-$(CONFIG_LIBAV) += \
 	src/fileaccess/fa_audio.c \
 
 SRCS-$(CONFIG_LIBNTFS)         += src/fileaccess/fa_ntfs.c
-SRCS-$(CONFIG_NATIVESMB)       += src/fileaccess/smb/fa_nativesmb.c \
+SRCS-$(CONFIG_NATIVESMB)       += src/fileaccess/smb/fa_smb2.c \
 				  src/fileaccess/smb/nmb.c
 SRCS-$(CONFIG_RAR)             += src/fileaccess/fa_rar.c
 

@@ -818,10 +818,13 @@ media_global_eventsink(void *opaque, prop_event_t event, ...)
   va_list ap;
   va_start(ap, event);
 
-  if(event != PROP_EXT_EVENT)
+  if(event != PROP_EXT_EVENT) {
+    va_end(ap);
     return;
+  }
 
   e = va_arg(ap, event_t *);
+  va_end(ap);
 
   if(event_is_type(e, EVENT_PLAYTRACK)) {
 #if ENABLE_PLAYQUEUE

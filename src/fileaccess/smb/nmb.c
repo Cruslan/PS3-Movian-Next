@@ -23,27 +23,13 @@
 #include "main.h"
 #include "networking/asyncio.h"
 #include "misc/endian.h"
-#include "task.h"
-#include "smbv1.h"
 #include "misc/str.h"
-#include "service.h"
 #include "nmb.h"
 
 static hts_mutex_t nmb_mutex;
 static hts_cond_t nmb_resolver_cond;
 
-LIST_HEAD(nmb_server_list, nmb_server);
 LIST_HEAD(nmb_resolve_list, nmb_resolve);
-
-typedef struct nmb_server {
-  LIST_ENTRY(nmb_server) ns_link;
-  char *ns_workgroup;
-  char *ns_name;
-  int ns_mark;
-  service_t *ns_service;
-} nmb_server_t;
-
-static struct nmb_server_list nmb_servers;
 
 typedef struct nmb_resolve {
   LIST_ENTRY(nmb_resolve) nr_link;
@@ -58,9 +44,6 @@ static struct nmb_resolve_list nmb_resolve_pending;
 static struct nmb_resolve_list nmb_resolve_sent;
 
 static asyncio_fd_t *nmb_udp_fd;
-static struct asyncio_timer nmb_timer;
-static struct asyncio_timer nmb_flush_timer;
-static uint16_t nmb_txid;
 static int nmb_resolver_signal;
 static uint16_t nmb_transaction_id_tally;
 
@@ -121,92 +104,7 @@ encode_name(const char *in, char *out, char name_type)
 
 
 /**
- *
- */
-static void
-ns_destroy(nmb_server_t *ns)
-{
-  LIST_REMOVE(ns, ns_link);
-  service_destroy(ns->ns_service);
-  free(ns->ns_name);
-  free(ns->ns_workgroup);
-  free(ns);
-}
-
-
-/**
- *
- */
-static void
-remove_all_servers(void *aux)
-{
-  nmb_server_t *ns;
-  while((ns = LIST_FIRST(&nmb_servers)) != NULL)
-    ns_destroy(ns);
-}
-
-
-/**
- *
- */
-static void
-query_master_browser(void *a)
-{
-  nmb_server_t *ns, *next;
-
-  net_addr_t na = {.na_family = 4};
-  memcpy(na.na_addr, a, 4);
-  free(a);
-
-  char **servers = smb_enum_servers(net_addr_str(&na));
-  if(servers == NULL)
-    return;
-
-  hts_mutex_lock(&nmb_mutex);
-
-  LIST_FOREACH(ns, &nmb_servers, ns_link)
-    ns->ns_mark++;
-
-  for(int i = 0; servers[i] != NULL; i+=2) {
-    const char *name = servers[i];
-    const char *workgroup = servers[i+1];
-    LIST_FOREACH(ns, &nmb_servers, ns_link) {
-      if(!strcmp(ns->ns_name, name) && !strcmp(ns->ns_workgroup, workgroup))
-        break;
-    }
-    if(ns == NULL) {
-      char id[64];
-      char url[64];
-
-      ns = calloc(1, sizeof(nmb_server_t));
-      ns->ns_name = strdup(name);
-      ns->ns_workgroup = strdup(workgroup);
-      LIST_INSERT_HEAD(&nmb_servers, ns, ns_link);
-
-      snprintf(id, sizeof(id), "%s/%s", workgroup, name);
-      snprintf(url, sizeof(url), "smb://%s", name);
-
-      ns->ns_service = service_create_managed(id, name, url, "server", NULL,
-                                              0, 0, SVC_ORIGIN_DISCOVERED);
-    } else {
-      ns->ns_mark = 0;
-    }
-  }
-
-  strvec_free(servers);
-
-  for(ns = LIST_FIRST(&nmb_servers); ns != NULL; ns = next) {
-
-    next = LIST_NEXT(ns, ns_link);
-    if(ns->ns_mark >= 2)
-      ns_destroy(ns);
-
-  }
-  hts_mutex_unlock(&nmb_mutex);
-}
-
-/**
- *
+ * Process incoming NetBIOS Name Service UDP responses.
  */
 static void
 nmb_udp_input(void *opaque, const void *data, int size,
@@ -223,15 +121,6 @@ nmb_udp_input(void *opaque, const void *data, int size,
     return;
   if(betoh_16(pkt->length) != 6)
     return;
-
-
-  if(pkt->h.transaction_id == nmb_txid) {
-    void *a = malloc(4);
-    memcpy(a, pkt->addr, 4);
-    task_run(query_master_browser, a);
-    asyncio_timer_arm_delta_sec(&nmb_flush_timer, 60);
-    return;
-  }
 
   nmb_resolve_t *nr;
 
@@ -275,18 +164,6 @@ nmb_send_query(const char *name, uint8_t type, int dups)
     asyncio_udp_send(nmb_udp_fd, &pkt, sizeof(pkt), &na);
   }
   return txid;
-}
-
-
-/**
- *
- */
-static void
-nmb_send_msb_query(void *aux)
-{
-  asyncio_timer_arm_delta_sec(&nmb_timer, 15);
-
-  nmb_txid = nmb_send_query("\001\002__MSBROWSE__\002\001", 1, 0);
 }
 
 
@@ -367,17 +244,12 @@ nmb_resolver_init(void)
 INITME(INIT_GROUP_NET, nmb_resolver_init, NULL, 0);
 
 /**
- *
+ * Initialize UDP socket used for NetBIOS Name Service resolution.
  */
 static void
 nmb_init(void)
 {
   nmb_udp_fd = asyncio_udp_bind("nmb", 0, nmb_udp_input, NULL, 0, 1);
-
-  asyncio_timer_init(&nmb_timer, nmb_send_msb_query, NULL);
-  asyncio_timer_init(&nmb_flush_timer, remove_all_servers, NULL);
-
-  nmb_send_msb_query(NULL);
 }
 
 INITME(INIT_GROUP_ASYNCIO, nmb_init, NULL, 0);

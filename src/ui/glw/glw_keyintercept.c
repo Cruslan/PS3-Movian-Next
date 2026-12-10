@@ -190,9 +190,10 @@ prop_callback(void *opaque, prop_event_t event, ...)
     break;
 
   default:
+    va_end(ap);
     return;
   }
-
+  va_end(ap);
 }
 
 

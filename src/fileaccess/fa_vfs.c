@@ -444,6 +444,7 @@ vfs_service_callback(void *opaque, prop_event_t event, ...)
                                 &vfs_exported_mappings));
     break;
   }
+  va_end(ap);
 }
 
 /**

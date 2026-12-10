@@ -229,6 +229,7 @@ font_event(void *opaque, prop_event_t event, ...)
     }
     break;
   }
+  va_end(ap);
 }
 
 

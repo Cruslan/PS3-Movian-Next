@@ -23,7 +23,9 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <unistd.h>
+#include <errno.h>
 #include <malloc.h>
 #include <dirent.h>
 #include <assert.h>
@@ -838,4 +840,70 @@ replace_gamefile(const char *name)
     close(fd);
   }
   free(buf);
+}
+
+/**
+ * POSIX gethostname() shim for PSL1GHT/newlib (required by portlibs libsmb2.a).
+ */
+int gethostname(char *name, size_t len);
+
+int
+gethostname(char *name, size_t len)
+{
+  if(name == NULL || len == 0) {
+    errno = EINVAL;
+    return -1;
+  }
+
+  snprintf(name, len, "ps3");
+  return 0;
+}
+
+/**
+ * POSIX fcntl() shim for PSL1GHT sockets (required by portlibs libsmb2.a).
+ *
+ * libsmb2's set_nonblocking() relies on fcntl(F_GETFL/F_SETFL, O_NONBLOCK),
+ * while newlib's stub returns ENOSYS. Map O_NONBLOCK on SOCKET_FD_MASK handles
+ * directly to GameOS netSetSockOpt(SOL_SOCKET, SO_NBIO).
+ */
+int
+fcntl(int fd, int cmd, ...)
+{
+  if((fd & SOCKET_FD_MASK) == 0) {
+    errno = ENOSYS;
+    return -1;
+  }
+
+  const s32 s = (s32)(fd & ~SOCKET_FD_MASK);
+
+  switch(cmd) {
+  case F_GETFL: {
+    int nbio = 0;
+    socklen_t len = sizeof(nbio);
+    if(netGetSockOpt(s, SOL_SOCKET, SO_NBIO, &nbio, &len) < 0)
+      return 0;
+    return nbio ? O_NONBLOCK : 0;
+  }
+
+  case F_SETFL: {
+    va_list ap;
+    int flags;
+    int nbio;
+
+    va_start(ap, cmd);
+    flags = va_arg(ap, int);
+    va_end(ap);
+
+    nbio = (flags & O_NONBLOCK) ? 1 : 0;
+    if(netSetSockOpt(s, SOL_SOCKET, SO_NBIO, &nbio, sizeof(nbio)) < 0) {
+      errno = EINVAL;
+      return -1;
+    }
+    return 0;
+  }
+
+  default:
+    errno = ENOSYS;
+    return -1;
+  }
 }

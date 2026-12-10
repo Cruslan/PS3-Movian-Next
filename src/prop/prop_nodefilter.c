@@ -1096,6 +1096,7 @@ prop_nf_dst_cb(void *opaque, prop_event_t event, ...)
     break;
 
   case PROP_DESTROYED:
+    va_end(ap);
     abort();
     break;
 
@@ -1113,6 +1114,7 @@ prop_nf_dst_cb(void *opaque, prop_event_t event, ...)
   default:
     break;
   }
+  va_end(ap);
 }
 
 

@@ -503,25 +503,32 @@ prop_callback(void *opaque, prop_event_t event, ...)
     break;
 
   case PROP_SET_FLOAT:
-    if(grabbed)
+    if(grabbed) {
+      va_end(ap);
       return;
+    }
     v = va_arg(ap, double);
     break;
 
   case PROP_SET_INT:
-    if(grabbed)
+    if(grabbed) {
+      va_end(ap);
       return;
+    }
     v = va_arg(ap, int);
     break;
 
   case PROP_VALUE_PROP:
     prop_ref_dec(sl->p);
     sl->p = prop_ref_inc(va_arg(ap, prop_t *));
+    va_end(ap);
     return;
 
   default:
+    va_end(ap);
     return;
   }
+  va_end(ap);
 
   if(sl->max - sl->min == 0)
     return;

@@ -242,8 +242,8 @@ htsp_reqreply(htsp_connection_t *hc, htsmsg_t *m)
   htsp_msg_t *hm = NULL;
   int retry = 0;
   char id[100];
-  char *username;
-  char *password;
+  char *username = NULL;
+  char *password = NULL;
   sha1_decl(shactx);
   uint8_t d[20];
 
@@ -255,6 +255,8 @@ htsp_reqreply(htsp_connection_t *hc, htsmsg_t *m)
   htsmsg_add_u32(m, "seq", seq);
 
  again:
+  username = NULL;
+  password = NULL;
 
   snprintf(id, sizeof(id), "htsp://%s:%d", hc->hc_hostname, hc->hc_port);
 
@@ -286,6 +288,8 @@ htsp_reqreply(htsp_connection_t *hc, htsmsg_t *m)
 
     free(username);
     free(password);
+    username = NULL;
+    password = NULL;
   }
 
   if(htsmsg_binary_serialize(m, &buf, &len, -1) < 0) {
@@ -314,6 +318,7 @@ htsp_reqreply(htsp_connection_t *hc, htsmsg_t *m)
       TAILQ_REMOVE(&hc->hc_rpc_queue, hm, hm_link);
       hts_mutex_unlock(&hc->hc_rpc_mutex);
       free(hm);
+      hm = NULL;
     }
     return NULL;
   }
@@ -343,6 +348,8 @@ htsp_reqreply(htsp_connection_t *hc, htsmsg_t *m)
     hts_mutex_unlock(&hc->hc_rpc_mutex);
     reply = hm->hm_msg;
     free(hm);
+    /* Reset hm so a retry iteration never observes a stale freed pointer */
+    hm = NULL;
 
   } else {
 
@@ -354,6 +361,8 @@ htsp_reqreply(htsp_connection_t *hc, htsmsg_t *m)
 
 
   if(!htsmsg_get_u32(reply, "noaccess", &noaccess) && noaccess) {
+    /* Discard the rejected reply before retrying authentication */
+    htsmsg_release(reply);
     retry++;
     goto again;
   }

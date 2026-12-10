@@ -210,10 +210,8 @@ A rigorous audit of `./ext/`, `src/`, and the PSL1GHT v2 toolchain (`/usr/local/
   * *Current State:* Image decoding (thumbnails, poster art, album covers) runs in software on the PPE via `libavcodec`, creating severe pipeline stalls and UI stuttering during fast list navigation.
   * *PSL1GHT Asset:* PSL1GHT v2 includes official GameOS SPU-accelerated wrappers: `libjpgdec.a` (`jpgDecCreateWithSpu`) and `libpngdec.a` (`pngDecCreateWithSpu`).
   * *Verdict:* High Feasibility & Transformative Performance. Offloads JPEG/PNG decompression entirely to the 6 SPEs, keeping the PPE responsive at a constant 60 FPS.
-* **Legacy SMBv1 (`src/fileaccess/smb/fa_nativesmb.c`) -> Modern SMB2/3 (`libsmb2.a`):**
-  * *Current State:* 2,942 lines of bespoke SMBv1/CIFS code using deprecated MD4 and DES. Completely incompatible with default Windows 10/11, Samba 4, and modern NAS shares.
-  * *Portlibs Asset:* Portlibs includes Ronnie Sahlberg's `libsmb2.a` (`<smb2/smb2.h>`).
-  * *Verdict:* Feasible & Mission-Critical for modern LAN storage access. Replaces 3,000 lines of brittle custom code with a robust, standard library.
+* **Modern SMB2/3 (`libsmb2.a` -> `src/fileaccess/smb/fa_smb2.c`):**
+  * *State:* Completed (see Section 73). Legacy SMBv1/CIFS (`fa_nativesmb.c`, `smbv1.h`) replaced with portlibs `libsmb2.a` (`<smb2/libsmb2.h>`), supporting SMB 2.02–3.1.1 and NTLMv2/NTLMSSP.
 * **Bespoke Archive Decoders (`fa_rar.c`, `fa_zip.c`) -> Portlibs `libunrar.a` & `libzip.a`:**
   * *Current State:* In-tree custom parsers limited to legacy formats (e.g. RAR2/3 only).
   * *Portlibs Asset:* `libunrar.a` and `libzip.a` are readily available in portlibs.
@@ -1913,6 +1911,59 @@ Transitioning from GCC 7.2.0 to GCC 13.2.0 with `-Wall -Werror` required resolvi
 ### 1. Changes
 * Updated [glwskins/flat/items/rect/video.view](glwskins/flat/items/rect/video.view), [glwskins/flat/items/list/video.view](glwskins/flat/items/list/video.view), and [glwskins/flat/items/list/tvepisode.view](glwskins/flat/items/list/tvepisode.view) to bind `$view.thumbError = isError();` on the thumbnail `image` widget and display `skin://icons/ic_error_48px.svg` (`alpha: 0.7`) in the thumbnail slot only when loading enters `GLW_STATUS_ERROR`.
 * Keeps loading state clean without false flashing during queued thumbnail decoding, while clearly marking bypassed next-gen (`AV1`/`HEVC`/`VP9`/`VP8`) or unsupported/unreadable video items in both Grid and List views.
+
+---
+
+## 73. SMB2/3 & NTLMv2 Migration via Portlibs `libsmb2.a` (Completed)
+
+### 1. Root Cause & Motivation
+* Legacy `src/fileaccess/smb/fa_nativesmb.c` implemented bespoke SMBv1 (`NT LM 0.12`) with non-extended-security NTLMv1 (MD4 + DES-ECB) only, failing against Samba 4.22 defaults (`server min protocol = SMB2_02`, `ntlm auth = ntlmv2-only`).
+* In addition, `cifs_get_connection()` opened the TCP socket and ran `SMB_NEG_PROTOCOL` before `keyring_lookup()` prompted for credentials, risking pre-auth idle socket drops (`Socket read error during setup`) while entering credentials on the PS3 OSK.
+
+### 2. Architectural Changes
+* **[src/fileaccess/smb/fa_smb2.c](src/fileaccess/smb/fa_smb2.c):** Implemented a clean `fa_protocol_t` (`"smb"`) backend backed by portlibs `libsmb2.a` (`SMB2_VERSION_ANY`, `SMB2_NEGOTIATE_SIGNING_ENABLED`, NTLMSSP/NTLMv2, SMB3 encryption).
+  - Resolves hostnames via `net_resolve_numeric()`, `net_resolve()`, and single-label `nmb_resolve()` prior to `smb2_connect_share()` because PSL1GHT `libsmb2.a` uses `inet_addr()` without `getaddrinfo()`.
+  - Prompts `keyring_lookup()` before initiating TCP/SMB2 connections, trying URL auth -> cached keyring -> `guest` -> interactive prompt.
+  - Uses a mutex-guarded pooled `smb2_session_t` cache (with 30s idle reaper and single transport-error retry) for `scandir`/`stat`/`unlink`/`rmdir`/`makedir`/`rename` plus `IPC$` `smb2_share_enum_sync()`, and dedicated `smb2_context` handles per open file (`smb2_pread`/`smb2_pwrite` chunked by negotiated max read/write size).
+* **[src/fileaccess/smb/nmb.c](src/fileaccess/smb/nmb.c):** Removed SMB1 master-browser `smb_enum_servers()` / `smbv1.h` dependency while preserving UDP port 137 `nmb_resolve()` NetBIOS hostname resolution.
+* **[src/arch/ps3/ps3_main.c](src/arch/ps3/ps3_main.c):** Added POSIX `gethostname()` shim required by `libsmb2.a` (`smb2_serve_port` in `libsmb2.o`) and POSIX `fcntl(F_GETFL/F_SETFL, O_NONBLOCK)` shim for `SOCKET_FD_MASK` sockets mapping `O_NONBLOCK` to `netSetSockOpt(SOL_SOCKET, SO_NBIO)` (preventing `smb2_read_from_socket()` from blocking indefinitely in `sys_net_bnet_recvfrom` after `TREE_CONNECT`).
+* **[Makefile](Makefile):** Linked `-lsmb2` before `-lnet -lnetctl -lsysbase -llv2` in `LDFLAGS_cfg`, switched `SRCS-$(CONFIG_NATIVESMB)` to `src/fileaccess/smb/fa_smb2.c`, and safely moved legacy `fa_nativesmb.c`, `smbv1.h`, and `nbt.h` to Trash (`kioclient` / Freedesktop Trash).
+
+### 3. Build Verification
+* Full PS3 build (`make -j12`) compiled cleanly with zero warnings in `fa_smb2.c`, `nmb.c`, and `ps3_main.c`, generating `build/movian.elf`, `build/pkg/USRDIR/EBOOT.BIN`, and `build/movian-next-20261210_163201.pkg`.
+
+---
+
+## 74. GCC `-fanalyzer` Triage & High-Signal Bug Fixes (Completed)
+
+### 1. Summary of Changes
+* Triaged full non-LTO GCC 13.2.0 `-fanalyzer` results across active `src/` units, intentionally leaving analyzer false positives untouched (`sys/queue.h` `LIST_FIRST`/`LIST_REMOVE` aliasing, `container_of` `&h->h` returns, `atomic_dec` refcounting, and `rstr_get()` null-split diagnostics).
+* **[src/backend/htsp/htsp.c](src/backend/htsp/htsp.c):** In `htsp_reqreply()`, initialized/cleared `username`, `password`, and `hm` across `retry` (`goto again;`), and released rejected `noaccess` `reply` `htsmsg_t` objects prior to retrying.
+* **[src/networking/asyncio_posix.c](src/networking/asyncio_posix.c):** In `asyncio_tcp_accept()`, checked `if(fd == -1)` before calling `net_change_nonblocking(fd, 0)`.
+* **[src/networking/ftp_server.c](src/networking/ftp_server.c):** In `get_data_channel()`, closed and reset `fc->fc_accept_socket` even when `accept()` returns `-1` to avoid leaking single-shot passive sockets.
+* **[src/backend/bittorrent/bencode.c](src/backend/bittorrent/bencode.c):** Freed allocated buffer `x` on unexpected NUL byte error exit in `bencode_parse_string()`.
+* **[src/image/pixmap.c](src/image/pixmap.c):** Guarded `pixmap_create()` `NULL` OOM returns in `rgb24_to_bgr32()`, `pixmap_rounded_corners()` (falling back to the original unrounded pixmap), and `be_pixmap()`.
+* **Matched `va_start`/`va_end` (18 leaks across 13 files):** Added missing `va_end(ap)` across all exit paths (including early returns and `abort()` traps) in `src/db/kvstore.c`, `src/fileaccess/fa_vfs.c`, `src/media/media.c`, `src/media/media_track.c`, `src/notifications.c`, `src/prop/prop_concat.c`, `src/prop/prop_grouper.c`, `src/prop/prop_reorder.c`, `src/prop/prop_window.c`, `src/prop/prop_nodefilter.c`, `src/text/fontstash.c`, `src/ui/glw/glw_keyintercept.c`, and `src/ui/glw/glw_slider.c`.
+
+### 2. Verification
+* Re-ran GCC `-fanalyzer` (`-Werror`) on all `18` modified files: all `18` `va-list-leak` warnings, `bencode.c` `malloc-leak`, `pixmap.c` `null-dereference` warnings, and `htsp.c` `hm` UAF/double-free warnings were eliminated.
+* Verified full PS3 LTO build (`make -j$(nproc)` -> exit `0`, generating `build/movian-next-20261210_173855.pkg`).
+
+---
+
+## 75. PS3 4GB+ MKV Fast-Scroll & SMB2 Cancellation/Resource Hardening (Completed)
+
+### 1. Root Cause
+* Rapidly scrolling SMB2 directories filled with 4GB+ MKVs caused simultaneous `fa_probe_metadata()` (`FA_BUFFERED_SMALL`) and `fa_image_from_video2()` (`FA_BUFFERED_BIG`) opens without cancellation propagation, spawning unbounded concurrent SMB3 sockets and `1 MB` LV2 `halloc()` buffers (`panic()` on PS3 256 MB OOM).
+
+### 2. Changes
+* **[src/fileaccess/fa_buffer.c](src/fileaccess/fa_buffer.c):** Scaled `FA_BUFFERED_SMALL` ring buffer size from `1 MB` down to `256 KB` (`4x 64 KB` chunks) while keeping `FA_BUFFERED_BIG` at `1 MB` for active video playback.
+* **[src/fileaccess/fa_imageloader.c](src/fileaccess/fa_imageloader.c):** Switched `fa_image_from_video2()` from `FA_BUFFERED_BIG` (`NULL` cancellable) to `FA_BUFFERED_SMALL | FA_NON_INTERACTIVE` with `foe.foe_cancellable = c`, added cancellation early-exits before `fa_stat_ex()` and under `image_from_video_mutex[1]`, and closed one-shot `#cover` / cancelled `ifv_*` contexts immediately upon completion.
+* **[src/fileaccess/smb/fa_smb2.c](src/fileaccess/smb/fa_smb2.c):** Kept `smb://` scheme unchanged, plumbed `foe_cancellable` across `smb2_fa_open()` and `smb2_fa_read()`, capped `SMB2_MAX_CHUNK_SIZE` at `256 KB`, lowered `FA_NON_INTERACTIVE` socket I/O timeout from `20s` to `6s`, and throttled concurrent background `FA_NON_INTERACTIVE` file opens (`SMB2_MAX_BG_OPEN_FILES = 3`) with `hts_cond_wait_timeout()` cancellation polling.
+
+### 3. Verification
+* Verified `fa_smb2.c` (`CLEAN`), `fa_buffer.c`, and `fa_imageloader.c` with GCC `-fanalyzer` (`0` new warnings), and completed a clean `-flto` PS3 build (`make -j$(nproc)` -> exit `0`), packaging `build/movian-next-20261210_215407.pkg`.
+
 
 
 

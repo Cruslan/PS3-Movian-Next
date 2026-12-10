@@ -754,9 +754,14 @@ fa_image_from_video2(const char *url, const image_meta_t *im,
     // Need to open
     int i;
     AVFormatContext *fctx;
+    fa_open_extra_t foe = {
+      .foe_cancellable = c
+    };
+    /* Use FA_BUFFERED_SMALL (256 KB buffer, 64 KB reads) and propagate cancellation
+     * so rapid scrolling through large MKVs drops pending I/O immediately. */
     fa_handle_t *fh = fa_open_ex(url, errbuf, errlen,
-                                 FA_BUFFERED_BIG | FA_NON_INTERACTIVE,
-                                 NULL);
+                                 FA_BUFFERED_SMALL | FA_NON_INTERACTIVE,
+                                 &foe);
 
     if(fh == NULL)
       return NULL;
@@ -1027,7 +1032,11 @@ fa_image_from_video2(const char *url, const image_meta_t *im,
   if(img == NULL)
     snprintf(errbuf, errlen, "Frame not found for %s", url);
 
-  if(ifv_ctx != NULL) {
+  if(auto_thumb || cancellable_is_cancelled(c)) {
+    /* Release one-shot #cover and cancelled contexts immediately instead of
+     * pinning SMB sockets and prefetch buffers while browsing directories. */
+    ifv_close();
+  } else if(ifv_ctx != NULL) {
     avcodec_flush_buffers(ifv_ctx);
     callout_arm(&thumb_flush_callout, ifv_autoclose, NULL, 5);
   }
@@ -1054,6 +1063,11 @@ fa_image_from_video(const char *url0, const image_meta_t *im,
   const char *siz;
   *tim++ = 0;
   int secs;
+
+  if(cancellable_is_cancelled(c)) {
+    snprintf(errbuf, errlen, "Cancelled");
+    return NULL;
+  }
 
   if(!strcmp(tim, "cover"))
     secs = -1;
@@ -1102,6 +1116,11 @@ fa_image_from_video(const char *url0, const image_meta_t *im,
   }
 
   hts_mutex_lock(&image_from_video_mutex[1]);
+  if(cancellable_is_cancelled(c)) {
+    hts_mutex_unlock(&image_from_video_mutex[1]);
+    snprintf(errbuf, errlen, "Cancelled");
+    return NULL;
+  }
   img = fa_image_from_video2(url, im, cacheid, errbuf, errlen,
                              secs, stattime, c);
   if(img == NULL && !cancellable_is_cancelled(c)) {

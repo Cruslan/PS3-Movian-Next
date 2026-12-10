@@ -199,6 +199,7 @@ eventsink(void *opaque, prop_event_t event, ...)
     *ep = event_create_action(ACTION_CANCEL);
     break;
   }
+  va_end(ap);
 }
 
 

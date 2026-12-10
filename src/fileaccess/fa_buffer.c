@@ -671,7 +671,8 @@ fa_buffered_open(const char *url, char *errbuf, size_t errsize, int flags,
   bf->bf_url = strdup(url);
   if(!(mflags & FA_BUFFERED_NO_PREFETCH))
     bf->bf_min_request = mflags & FA_BUFFERED_BIG ? 256 * 1024 : 64 * 1024;
-  bf->bf_mem_size = 1024 * 1024;
+  /* Keep FA_BUFFERED_SMALL at 256 KB (4x 64 KB chunks) to avoid LV2 halloc() OOM panics on PS3 */
+  bf->bf_mem_size = (mflags & FA_BUFFERED_BIG) ? (1024 * 1024) : (256 * 1024);
   bf->bf_flags = flags;
 
   bf->bf_src = fh;

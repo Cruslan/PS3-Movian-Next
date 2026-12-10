@@ -186,8 +186,10 @@ src_cb(void *opaque, prop_event_t event, ...)
 
   default:
     fprintf(stderr, "prop_window can't handle event %d\n", event);
+    va_end(ap);
     abort();
   }
+  va_end(ap);
 }
 
 

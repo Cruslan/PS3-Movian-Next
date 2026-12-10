@@ -410,6 +410,7 @@ kv_cb(void *opaque, prop_event_t event, ...)
   default:
     break;
   }
+  va_end(ap);
 }
 
 

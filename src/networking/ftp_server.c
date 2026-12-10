@@ -467,12 +467,12 @@ get_data_channel(ftp_connection_t *fc)
     struct sockaddr_in sin;
     socklen_t slen = sizeof(struct sockaddr_in);
     int fd = accept(fc->fc_accept_socket, (struct sockaddr *)&sin, &slen);
+    /* Always close the single-shot passive listen socket even if accept() fails */
+    close(fc->fc_accept_socket);
+    fc->fc_accept_socket = -1;
     if(fd == -1) {
       return NULL;
     }
-
-    close(fc->fc_accept_socket);
-    fc->fc_accept_socket= -1;
 
     return tcp_from_fd(fd);
   }

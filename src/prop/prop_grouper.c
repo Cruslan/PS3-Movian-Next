@@ -195,6 +195,7 @@ node_set_group(void *opaque, prop_event_t event, ...)
     group = NULL;
     break;
   }
+  va_end(ap);
   node_update_group(pgn, group);
 }
 
@@ -298,8 +299,10 @@ src_cb(void *opaque, prop_event_t event, ...)
     break;
 
   default:
+    va_end(ap);
     abort();
   }
+  va_end(ap);
 }
 
 

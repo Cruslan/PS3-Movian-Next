@@ -570,8 +570,10 @@ mtm_update_tracks(void *opaque, prop_event_t event, ...)
     break;
     
   default:
+    va_end(ap);
     abort();
   }
+  va_end(ap);
 }
 
 

@@ -212,6 +212,8 @@ rgb24_to_bgr32(pixmap_t *src)
 {
   pixmap_t *dst = pixmap_create(src->pm_width, src->pm_height, PIXMAP_BGR32,
 				src->pm_margin);
+  if(dst == NULL)
+    return NULL;
   int y;
   
   for(y = 0; y < src->pm_height; y++) {
@@ -245,6 +247,8 @@ pixmap_rounded_corners(pixmap_t *pm, int r, int which)
 
   case PIXMAP_RGB24:
     tmp = rgb24_to_bgr32(pm);
+    if(tmp == NULL)
+      return pm;
     pixmap_release(pm);
     pm = tmp;
     break;
@@ -1080,11 +1084,16 @@ be_pixmap_loader(const char *url, const image_meta_t *im,
     }
 
     pixmap_t *pm = pixmap_create(w, h, PIXMAP_BGR32, im->im_margin);
+    if(pm == NULL) {
+      snprintf(errbuf, errlen, "Out of memory");
+      return NULL;
+    }
     pm->pm_flags |= PIXMAP_OPAQUE;
     pixmap_horizontal_gradient(pm, t, b);
     img = image_create_from_pixmap(pm);
     pixmap_release(pm);
-    img->im_flags |= IMAGE_ADAPTED;
+    if(img != NULL)
+      img->im_flags |= IMAGE_ADAPTED;
 
   } else {
     snprintf(errbuf, errlen, "Invalid URL");
