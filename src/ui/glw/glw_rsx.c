@@ -187,367 +187,632 @@ typedef struct reality_program_attrib {
 } realityProgramAttrib;
 
 /**
- * @brief Modernizes a vertex program binary from legacy libreality format to PSL1GHT v2.
- *
- * Detects whether the binary payload loaded from dataroot:// is a 2011-era libreality
- * vertex program. If legacy format is detected, reconstructs an authentic PSL1GHT v2
- * rsxVertexProgram structure in dynamically allocated heap memory, expanding 8-byte
- * attribute entries to 12-byte rsxProgramAttrib records, relocating constant tables
- * and string pools, and ensuring strict 16-byte microcode instruction alignment.
- *
- * @param raw_data Pointer to the raw binary shader payload loaded from disk.
- * @param raw_size Byte size of the raw binary shader payload.
- * @return rsxVertexProgram* Modernized PSL1GHT v2 vertex program descriptor, or NULL on error.
- *
- * @complexity Time: O(N) where N is shader binary byte length. Space: O(N) allocated buffer.
+ * Legacy PSL1GHT v2 (cgcomp) binary headers and parameter records.
+ * Movian's bundled res/shaders/rsx/ .vp/.fp files use this big-endian layout.
+ * PSL1GHT nightly-2026-12-20 replaced it with rsxShaderProgram ("RSXS").
+ */
+#define LEGACY_PARAM_FLOAT    5
+#define LEGACY_PARAM_FLOAT4   9
+#define LEGACY_PARAM_FLOAT4x4 11
+#define LEGACY_PARAM_SAMPLER2D 15
+
+typedef struct legacy_v2_vp {
+  uint16_t magic;       /* 0x5650 */
+  uint16_t _pad0;       /* 0 */
+  uint16_t num_regs;
+  uint16_t num_attr;
+  uint16_t num_const;
+  uint16_t num_insn;
+  uint32_t attr_off;
+  uint32_t const_off;
+  uint32_t ucode_off;
+  uint32_t input_mask;
+  uint32_t output_mask;
+  uint32_t const_start;
+  uint32_t insn_start;
+} legacyV2VP;
+
+typedef struct legacy_v2_fp {
+  uint16_t magic;       /* 0x4650 */
+  uint16_t _pad0;       /* 0 */
+  uint16_t num_regs;
+  uint16_t num_attr;
+  uint16_t num_const;
+  uint16_t num_insn;
+  uint32_t attr_off;
+  uint32_t const_off;
+  uint32_t ucode_off;
+  uint32_t fp_control;
+  uint16_t texcoords;
+  uint16_t texcoord2D;
+  uint16_t texcoord3D;
+  uint16_t _pad1;
+} legacyV2FP;
+
+typedef struct legacy_v2_attrib {
+  uint32_t name_off;
+  uint32_t index;
+  uint8_t  type;
+  uint8_t  _pad0[3];
+} legacyV2Attrib;
+
+typedef struct legacy_v2_const {
+  uint32_t name_off;
+  uint32_t index;
+  uint8_t  type;
+  uint8_t  is_internal;
+  uint8_t  count;
+  uint8_t  _pad0;
+  float    values[4];
+} legacyV2Const;
+
+/* Small dynamic string table helper for assembling rsxShaderProgram containers. */
+typedef struct rsx_strtab {
+  char   *data;
+  size_t  len;
+  size_t  cap;
+} rsx_strtab_t;
+
+static int
+rsx_strtab_init(rsx_strtab_t *st)
+{
+  st->cap = 256;
+  st->data = malloc(st->cap);
+  if(st->data == NULL)
+    return -1;
+  st->data[0] = '\0'; /* offset 0 is always the empty string */
+  st->len = 1;
+  return 0;
+}
+
+static void
+rsx_strtab_free(rsx_strtab_t *st)
+{
+  free(st->data);
+  st->data = NULL;
+  st->len = 0;
+  st->cap = 0;
+}
+
+static uint32_t
+rsx_strtab_add(rsx_strtab_t *st, const char *s)
+{
+  if(s == NULL || s[0] == '\0')
+    return 0;
+
+  size_t slen = strlen(s) + 1;
+  if(st->len + slen > st->cap) {
+    size_t ncap = st->cap * 2;
+    while(ncap < st->len + slen)
+      ncap *= 2;
+    char *ndata = realloc(st->data, ncap);
+    if(ndata == NULL)
+      return 0;
+    st->data = ndata;
+    st->cap = ncap;
+  }
+
+  uint32_t off = (uint32_t)st->len;
+  memcpy(st->data + st->len, s, slen);
+  st->len += slen;
+  return off;
+}
+
+static inline const char *
+safe_str_at(const char *base, size_t size, uint32_t off)
+{
+  if(off == 0 || off >= size)
+    return "";
+  if(memchr(base + off, '\0', size - off) == NULL)
+    return "";
+  return base + off;
+}
+
+static inline uint32_t
+align_up(uint32_t v, uint32_t align)
+{
+  return (v + align - 1u) & ~(align - 1u);
+}
+
+/**
+ * @brief Converts a vertex program binary (RSXS, cgcomp v2, or libreality v1)
+ *        into an rsxShaderProgram container compatible with PSL1GHT 8f7a257+.
  */
 static rsxVertexProgram *
 rsx_modernize_vp(const void *raw_data, size_t raw_size)
 {
-  if(raw_data == NULL || raw_size < sizeof(realityVertexProgram))
+  if(raw_data == NULL || raw_size < 4)
     return NULL;
+
+  /* Already in new rsx-cgc / librsxcgc container format ("RSXS") */
+  if(raw_size >= sizeof(rsxShaderProgram)) {
+    uint32_t magic32 = 0;
+    memcpy(&magic32, raw_data, sizeof(magic32));
+    if(magic32 == RSX_SHADER_MAGIC) {
+      rsxShaderProgram *vp = malloc(raw_size);
+      if(vp != NULL)
+        memcpy(vp, raw_data, raw_size);
+      return vp;
+    }
+  }
 
   const uint16_t magic = *(const uint16_t *)raw_data;
   if(magic != 0x5650)
     return NULL;
 
-  /* In PSL1GHT v2 rsxVertexProgram, offset 2 is _pad0 which is strictly 0.
-   * In legacy libreality, offset 2 is num_attrib which is non-zero (>= 2). */
-  const uint16_t pad_or_num_attrib = ((const uint16_t *)raw_data)[1];
-  if(pad_or_num_attrib == 0) {
-    /* Already in modern PSL1GHT v2 format; clone into independent heap buffer */
-    rsxVertexProgram *vp = malloc(raw_size);
-    if(vp != NULL)
-      memcpy(vp, raw_data, raw_size);
-    return vp;
+  const uint16_t off2 = ((const uint16_t *)raw_data)[1];
+  const char *src = (const char *)raw_data;
+
+  uint16_t num_regs = 32, num_attr = 0, num_const = 0, num_insn = 0;
+  uint32_t attr_off = 0, const_off = 0, ucode_off = 0;
+  uint32_t input_mask = 0, output_mask = 0, insn_slot = 0;
+  int is_v2 = (off2 == 0);
+
+  if(is_v2) {
+    if(raw_size < sizeof(legacyV2VP))
+      return NULL;
+    const legacyV2VP *ov = (const legacyV2VP *)raw_data;
+    num_regs    = ov->num_regs ? ov->num_regs : 1;
+    num_attr    = ov->num_attr;
+    num_const   = ov->num_const;
+    num_insn    = ov->num_insn;
+    attr_off    = ov->attr_off;
+    const_off   = ov->const_off;
+    ucode_off   = ov->ucode_off;
+    input_mask  = ov->input_mask;
+    output_mask = ov->output_mask;
+    insn_slot   = ov->insn_start;
+  } else {
+    if(raw_size < sizeof(realityVertexProgram))
+      return NULL;
+    const realityVertexProgram *ov = (const realityVertexProgram *)raw_data;
+    num_regs    = 32;
+    num_attr    = ov->num_attrib;
+    num_const   = (uint16_t)ov->num_const;
+    num_insn    = (uint16_t)ov->num_insn;
+    attr_off    = ov->attrib_off;
+    const_off   = ov->const_off;
+    ucode_off   = ov->ucode_off;
+    input_mask  = ov->input_mask;
+    output_mask = ov->output_mask;
+    insn_slot   = 0;
   }
 
-  const realityVertexProgram *old_vp = (const realityVertexProgram *)raw_data;
-  const uint16_t num_attrib = old_vp->num_attrib;
-  const uint32_t num_const  = old_vp->num_const;
-  const uint32_t num_insn   = old_vp->num_insn;
-  const uint32_t attrib_off = old_vp->attrib_off;
-  const uint32_t const_off  = old_vp->const_off;
-  const uint32_t ucode_off  = old_vp->ucode_off;
-
-  /* Basic safety boundary validation */
-  if(attrib_off >= raw_size || (num_const > 0 && const_off >= raw_size) || ucode_off >= raw_size)
+  const uint32_t ucode_len = (uint32_t)num_insn * 16u;
+  if(attr_off > raw_size || ucode_off > raw_size || ucode_len > raw_size - ucode_off)
+    return NULL;
+  if(num_const > 0 && (const_off > raw_size || (size_t)num_const * sizeof(legacyV2Const) > raw_size - const_off))
+    return NULL;
+  const size_t attr_stride = is_v2 ? sizeof(legacyV2Attrib) : sizeof(realityProgramAttrib);
+  if(num_attr > 0 && (size_t)num_attr * attr_stride > raw_size - attr_off)
     return NULL;
 
-  const realityProgramAttrib *old_attrs = (const realityProgramAttrib *)((const char *)raw_data + attrib_off);
-  const rsxProgramConst *old_consts = (const rsxProgramConst *)((const char *)raw_data + const_off);
+  const legacyV2Const *old_consts = (const legacyV2Const *)(src + const_off);
 
-  /* Find minimum string offset in the payload to copy strings and microcode */
-  uint32_t min_str_off = ucode_off;
-  for(uint16_t i = 0; i < num_attrib; i++) {
-    if(old_attrs[i].name_off != 0 && old_attrs[i].name_off < min_str_off)
-      min_str_off = old_attrs[i].name_off;
-  }
-  for(uint32_t i = 0; i < num_const; i++) {
-    if(old_consts[i].name_off != 0 && old_consts[i].name_off < min_str_off)
-      min_str_off = old_consts[i].name_off;
+  /* Count uniform parameters vs internal literal constants */
+  uint16_t param_count = num_attr;
+  uint16_t lit_count = 0;
+  for(uint16_t i = 0; i < num_const; i++) {
+    if(old_consts[i].is_internal)
+      lit_count++;
+    else
+      param_count++;
   }
 
-  if(min_str_off > raw_size)
-    min_str_off = ucode_off;
-
-  /* Layout modern PSL1GHT v2 structure:
-   * 0x00 .. 0x3f: rsxVertexProgram header (padded to 64 bytes)
-   * 0x40 .. : rsxProgramAttrib array (num_attrib * 12 bytes)
-   * Followed by: rsxProgramConst array (num_const * 28 bytes)
-   * Followed by: string table
-   * Followed by: hardware microcode aligned to 16 bytes */
-  const uint32_t new_attr_off    = 64;
-  const uint32_t new_const_off   = new_attr_off + (num_attrib * sizeof(rsxProgramAttrib));
-  const uint32_t new_strings_off = new_const_off + (num_const * sizeof(rsxProgramConst));
-  const uint32_t str_len         = (ucode_off > min_str_off) ? (ucode_off - min_str_off) : 0;
-  const uint32_t new_ucode_off   = (new_strings_off + str_len + 15) & ~15;
-  const uint32_t ucode_len       = num_insn * 16;
-  const uint32_t new_total_size  = new_ucode_off + ucode_len;
-
-  rsxVertexProgram *new_vp = calloc(1, new_total_size);
-  if(new_vp == NULL)
+  rsx_strtab_t st;
+  if(rsx_strtab_init(&st) != 0)
     return NULL;
 
-  char *dst_base = (char *)new_vp;
-  const char *src_base = (const char *)raw_data;
-
-  /* Copy string table and microcode blocks */
-  if(str_len > 0)
-    memcpy(dst_base + new_strings_off, src_base + min_str_off, str_len);
-  if(ucode_len > 0 && ucode_off + ucode_len <= raw_size)
-    memcpy(dst_base + new_ucode_off, src_base + ucode_off, ucode_len);
-
-  const int32_t str_delta = (int32_t)new_strings_off - (int32_t)min_str_off;
-
-  /* Populate converted 12-byte rsxProgramAttrib array */
-  rsxProgramAttrib *new_attrs = (rsxProgramAttrib *)(dst_base + new_attr_off);
-  for(uint16_t i = 0; i < num_attrib; i++) {
-    new_attrs[i].name_off = (old_attrs[i].name_off != 0) ? (old_attrs[i].name_off + str_delta) : 0;
-    new_attrs[i].index    = old_attrs[i].index;
-    new_attrs[i].type     = 0;
-    new_attrs[i]._pad0[0] = 0;
-    new_attrs[i]._pad0[1] = 0;
-    new_attrs[i]._pad0[2] = 0;
+  rsxShaderParameter *params = param_count ? calloc(param_count, sizeof(*params)) : NULL;
+  rsxShaderConstant *lits = lit_count ? calloc(lit_count, sizeof(*lits)) : NULL;
+  if((param_count && params == NULL) || (lit_count && lits == NULL)) {
+    free(params);
+    free(lits);
+    rsx_strtab_free(&st);
+    return NULL;
   }
 
-  /* Populate converted 28-byte rsxProgramConst array */
-  rsxProgramConst *new_consts = (rsxProgramConst *)(dst_base + new_const_off);
-  for(uint32_t i = 0; i < num_const; i++) {
-    new_consts[i] = old_consts[i];
-    if(new_consts[i].name_off != 0)
-      new_consts[i].name_off += str_delta;
+  uint16_t pi = 0;
+  uint32_t active_input_mask = input_mask;
+  for(uint16_t i = 0; i < num_attr; i++) {
+    uint32_t name_off = 0, index = 0;
+    if(is_v2) {
+      const legacyV2Attrib *a = (const legacyV2Attrib *)(src + attr_off + i * sizeof(legacyV2Attrib));
+      name_off = a->name_off;
+      index = a->index;
+    } else {
+      const realityProgramAttrib *a = (const realityProgramAttrib *)(src + attr_off + i * sizeof(realityProgramAttrib));
+      name_off = a->name_off;
+      index = a->index;
+    }
+    active_input_mask |= (1u << index);
+    params[pi].name  = rsx_strtab_add(&st, safe_str_at(src, raw_size, name_off));
+    params[pi].index = (uint16_t)index;
+    params[pi].type  = RSX_SHADER_TYPE_FLOAT;
+    params[pi].rows  = 0;
+    params[pi].cols  = 4;
+    params[pi].res   = RSX_SHADER_RES_ATTR;
+    params[pi].var   = RSX_SHADER_VARYING;
+    params[pi].flags = RSX_SHADER_PARAM_REFERENCED;
+    params[pi].paramno = -1;
+    pi++;
   }
 
-  /* Fill modern PSL1GHT v2 vertex program header:
-   * Map input and output masks from the libreality header.
-   * Furthermore, actively ensure that every declared input attribute slot
-   * is guaranteed to be enabled in input_mask so that NV40 register 0x1ff4
-   * (NV40_3D_VP_ATTRIB_EN) is fully active, particularly Attribute 0 (a_position)
-   * which triggers the hardware vertex assembly pipe.
-   * Allocate 32 temporary vector registers for NV40 vertex calculations. */
-  uint32_t active_input_mask = old_vp->input_mask;
-  for(uint16_t i = 0; i < num_attrib; i++) {
-    active_input_mask |= (1u << old_attrs[i].index);
+  uint16_t li = 0;
+  const char *active_matrix_name = NULL;
+  uint32_t active_matrix_rows_left = 0;
+  uint32_t active_matrix_row_idx = 0;
+  for(uint16_t i = 0; i < num_const; i++) {
+    const legacyV2Const *c = &old_consts[i];
+    if(c->is_internal) {
+      lits[li].index = c->index;
+      memcpy(lits[li].value, c->values, sizeof(lits[li].value));
+      li++;
+      continue;
+    }
+
+    char row_buf[128];
+    const char *cname = safe_str_at(src, raw_size, c->name_off);
+    if(cname[0] == '\0' && active_matrix_name != NULL && active_matrix_rows_left > 0) {
+      snprintf(row_buf, sizeof(row_buf), "%s[%u]", active_matrix_name, active_matrix_row_idx++);
+      active_matrix_rows_left--;
+      cname = row_buf;
+    } else if(c->count == 4 || c->type == LEGACY_PARAM_FLOAT4x4) {
+      active_matrix_name = cname;
+      active_matrix_rows_left = 3; /* legacy v2 lists row 0 on matrix entry, rows 1..3 unnamed */
+      active_matrix_row_idx = 1;
+    } else {
+      active_matrix_name = NULL;
+      active_matrix_rows_left = 0;
+    }
+
+    params[pi].name  = rsx_strtab_add(&st, cname);
+    params[pi].index = (uint16_t)c->index;
+    params[pi].type  = RSX_SHADER_TYPE_FLOAT;
+    params[pi].rows  = (c->count == 4 || c->type == LEGACY_PARAM_FLOAT4x4) ? 4 : 0;
+    params[pi].cols  = 4;
+    params[pi].res   = RSX_SHADER_RES_CONST;
+    params[pi].var   = RSX_SHADER_UNIFORM;
+    params[pi].flags = RSX_SHADER_PARAM_REFERENCED;
+    params[pi].paramno = -1;
+    pi++;
   }
 
-  new_vp->magic       = 0x5650;
-  new_vp->_pad0       = 0;
-  new_vp->num_regs    = 32;
-  new_vp->num_attr    = num_attrib;
-  new_vp->num_const   = (uint16_t)num_const;
-  new_vp->num_insn    = (uint16_t)num_insn;
-  new_vp->attr_off    = new_attr_off;
-  new_vp->const_off   = new_const_off;
-  new_vp->ucode_off   = new_ucode_off;
-  new_vp->input_mask  = active_input_mask;
-  new_vp->output_mask = old_vp->output_mask;
-  new_vp->const_start = 0;
-  new_vp->insn_start  = 0;
+  /* Assemble rsxShaderProgram container layout:
+   * 0x00 header (64B) | 0x40 ucode (16B aligned) | params | constants | strings */
+  const uint32_t hdr_size     = sizeof(rsxShaderProgram);
+  const uint32_t new_ucode_off = hdr_size;
+  const uint32_t params_off   = align_up(new_ucode_off + ucode_len, 4);
+  const uint32_t params_bytes = (uint32_t)param_count * sizeof(rsxShaderParameter);
+  const uint32_t consts_off   = align_up(params_off + params_bytes, 4);
+  const uint32_t consts_bytes = (uint32_t)lit_count * sizeof(rsxShaderConstant);
+  const uint32_t strings_off  = consts_off + consts_bytes;
+  const uint32_t total_size   = strings_off + (uint32_t)st.len;
 
-  return new_vp;
+  rsxShaderProgram *out = calloc(1, total_size);
+  if(out == NULL) {
+    free(params);
+    free(lits);
+    rsx_strtab_free(&st);
+    return NULL;
+  }
+
+  out->magic          = RSX_SHADER_MAGIC;
+  out->version        = RSX_SHADER_VERSION;
+  out->profile        = RSX_SHADER_VERTEX;
+  out->size           = total_size;
+  out->ucode          = new_ucode_off;
+  out->ucodeSize      = ucode_len;
+  out->parameters     = param_count ? params_off : 0;
+  out->parameterCount = param_count;
+  out->constants      = lit_count ? consts_off : 0;
+  out->constantCount  = lit_count;
+  out->strings        = strings_off;
+
+  out->program.vertex.inputMask        = active_input_mask;
+  out->program.vertex.outputMask       = output_mask;
+  out->program.vertex.userClipMask     = 0;
+  out->program.vertex.instructionCount = num_insn;
+  out->program.vertex.instructionSlot  = (uint16_t)insn_slot;
+  out->program.vertex.registerCount    = (uint8_t)(num_regs >= 1 ? (num_regs > 255 ? 255 : num_regs) : 1);
+
+  char *dst = (char *)out;
+  if(ucode_len > 0)
+    memcpy(dst + new_ucode_off, src + ucode_off, ucode_len);
+  if(params_bytes > 0)
+    memcpy(dst + params_off, params, params_bytes);
+  if(consts_bytes > 0)
+    memcpy(dst + consts_off, lits, consts_bytes);
+  memcpy(dst + strings_off, st.data, st.len);
+
+  free(params);
+  free(lits);
+  rsx_strtab_free(&st);
+  return out;
 }
 
 /**
- * @brief Modernizes a fragment program binary from legacy libreality format to PSL1GHT v2.
+ * @brief Converts a fragment program binary (RSXS, cgcomp v2, or libreality v1)
+ *        into an rsxShaderProgram container compatible with PSL1GHT 8f7a257+.
  *
- * Detects whether the binary payload loaded from dataroot:// is a 2011-era libreality
- * fragment program. If legacy format is detected, reconstructs an authentic PSL1GHT v2
- * rsxFragmentProgram structure in dynamically allocated heap memory, expanding 8-byte
- * attribute entries to 12-byte rsxProgramAttrib records, relocating constant offset
- * patch tables, constant descriptors, and string pools, and guaranteeing 16-byte
- * alignment for the NV40 fragment microcode.
- *
- * @param raw_data Pointer to the raw binary shader payload loaded from disk.
- * @param raw_size Byte size of the raw binary shader payload.
- * @return rsxFragmentProgram* Modernized PSL1GHT v2 fragment program descriptor, or NULL on error.
- *
- * @complexity Time: O(N) where N is shader binary byte length. Space: O(N) allocated buffer.
+ * For legacy v2/v1 shaders, preserves Movian's texCoords2D normalization so
+ * "f_tex*" varying interpolators are routed as 2D while non-texture color
+ * interpolators (f_col_mul, f_col_off) remain 3D/4D to avoid zeroing Blue.
+ * Also expands legacy unnamed matrix row entries into "<name>[0..3]" records
+ * so librsx's __rsxGetMatrixRow() patches all 4 rows of u_colormtx cleanly.
  */
 static rsxFragmentProgram *
 rsx_modernize_fp(const void *raw_data, size_t raw_size)
 {
-  if(raw_data == NULL || raw_size < sizeof(realityFragmentProgram))
+  if(raw_data == NULL || raw_size < 4)
     return NULL;
+
+  /* Already in new rsx-cgc / librsxcgc container format ("RSXS") */
+  if(raw_size >= sizeof(rsxShaderProgram)) {
+    uint32_t magic32 = 0;
+    memcpy(&magic32, raw_data, sizeof(magic32));
+    if(magic32 == RSX_SHADER_MAGIC) {
+      rsxShaderProgram *fp = malloc(raw_size);
+      if(fp != NULL)
+        memcpy(fp, raw_data, raw_size);
+      return fp;
+    }
+  }
 
   const uint16_t magic = *(const uint16_t *)raw_data;
   if(magic != 0x4650)
     return NULL;
 
-  /* In PSL1GHT v2 rsxFragmentProgram, offset 2 is _pad0 which is strictly 0.
-   * In legacy libreality, offset 2 is num_attrib which is non-zero (>= 2). */
-  const uint16_t pad_or_num_attrib = ((const uint16_t *)raw_data)[1];
-  if(pad_or_num_attrib == 0) {
-    /* Already in modern PSL1GHT v2 format; clone into independent heap buffer */
-    rsxFragmentProgram *fp = malloc(raw_size);
-    if(fp != NULL) {
-      memcpy(fp, raw_data, raw_size);
+  const uint16_t off2 = ((const uint16_t *)raw_data)[1];
+  const char *src = (const char *)raw_data;
+  int is_v2 = (off2 == 0);
 
-      /**
-       * Normalization for modern PSL1GHT v2 shaders generated by cgcomp:
-       * When a varying texture coordinate has > 2 components (e.g. varying vec4 f_tex,
-       * used in Movian to pack dual 2D coords), cgcomp (compilerfp.cpp:404) erroneously
-       * classifies it as a 3D texture coordinate (setting texcoord3D and clearing texcoord2D).
-       * In librsx (rsxLoadFragmentProgramLocation) and RSX NV40 hardware, bit 0 of
-       * NV40TCL_TEX_COORD_CONTROL(i) is driven by texcoord2D. If bit 0 is 0, 2D texture
-       * coordinate generation is disabled, breaking all 2D texture and image sampling.
-       *
-       * Movian exclusively uses 2D planar textures. We inspect all attribute descriptors
-       * to identify texture coordinate interpolators ("f_tex*") and configure
-       * texcoord2D and texcoords properly. Non-texture interpolators (such as f_col_mul,
-       * f_col_off) retain 3D/4D classification to prevent hardware zeroing of the Blue (Z) channel.
-       */
-      const rsxProgramAttrib *attrs = (const rsxProgramAttrib *)((const char *)fp + fp->attr_off);
-      uint16_t active_texcoords = 0xff;
-      uint16_t active_texcoord2D = 0;
+  uint16_t num_regs = 2, num_attr = 0, num_const = 0, num_insn = 0;
+  uint32_t attr_off = 0, const_off = 0, ucode_off = 0;
 
-      for(uint16_t i = 0; i < fp->num_attr; i++) {
-        if(attrs[i].name_off != 0 && attrs[i].name_off < raw_size) {
-          const char *name = (const char *)fp + attrs[i].name_off;
-          if((strncasecmp(name, "f_tex", 5) == 0) &&
-             attrs[i].index >= 4 && attrs[i].index < 12) {
-            uint32_t unit = attrs[i].index - 4;
-            active_texcoord2D |= (1u << unit);
-          }
-        }
-      }
-
-      fp->fp_control  = 0x40 | (active_texcoords ? 0x8000 : 0);
-      fp->texcoords   = active_texcoords;
-      fp->texcoord2D  = active_texcoord2D;
-      fp->texcoord3D  = active_texcoords & ~active_texcoord2D;
-    }
-    return fp;
+  if(is_v2) {
+    if(raw_size < sizeof(legacyV2FP))
+      return NULL;
+    const legacyV2FP *of = (const legacyV2FP *)raw_data;
+    num_regs  = of->num_regs;
+    num_attr  = of->num_attr;
+    num_const = of->num_const;
+    num_insn  = of->num_insn;
+    attr_off  = of->attr_off;
+    const_off = of->const_off;
+    ucode_off = of->ucode_off;
+  } else {
+    if(raw_size < sizeof(realityFragmentProgram))
+      return NULL;
+    const realityFragmentProgram *of = (const realityFragmentProgram *)raw_data;
+    num_regs  = (uint16_t)of->num_regs;
+    num_attr  = of->num_attrib;
+    num_const = (uint16_t)of->num_const;
+    num_insn  = of->num_insn;
+    attr_off  = of->attrib_off;
+    const_off = of->const_off;
+    ucode_off = of->ucode_off;
   }
 
-  const realityFragmentProgram *old_fp = (const realityFragmentProgram *)raw_data;
-  const uint16_t num_attrib = old_fp->num_attrib;
-  const uint32_t num_const  = old_fp->num_const;
-  const uint16_t num_insn   = old_fp->num_insn;
-  const uint32_t num_regs   = old_fp->num_regs;
-  const uint32_t attrib_off = old_fp->attrib_off;
-  const uint32_t const_off  = old_fp->const_off;
-  const uint32_t ucode_off  = old_fp->ucode_off;
-
-  /* Basic safety boundary validation */
-  if(attrib_off >= raw_size || (num_const > 0 && const_off >= raw_size) || ucode_off >= raw_size)
+  const uint32_t ucode_len = (uint32_t)num_insn * 16u;
+  if(attr_off > raw_size || ucode_off > raw_size || ucode_len > raw_size - ucode_off)
+    return NULL;
+  const size_t attr_stride = is_v2 ? sizeof(legacyV2Attrib) : sizeof(realityProgramAttrib);
+  if(num_attr > 0 && (size_t)num_attr * attr_stride > raw_size - attr_off)
+    return NULL;
+  if(num_const > 0 && (const_off > raw_size || (size_t)num_const * sizeof(legacyV2Const) > raw_size - const_off))
     return NULL;
 
-  const realityProgramAttrib *old_attrs = (const realityProgramAttrib *)((const char *)raw_data + attrib_off);
+  const legacyV2Const *old_consts = (const legacyV2Const *)(src + const_off);
 
-  /* In libreality fragment shaders, all non-attribute data (const offset tables,
-   * constant descriptors, and string table) resides between old_payload_start and ucode_off.
-   * old_payload_start = attrib_off + (num_attrib * 8). */
-  const uint32_t old_payload_start = attrib_off + (num_attrib * sizeof(realityProgramAttrib));
-  if(old_payload_start > raw_size || old_payload_start > ucode_off)
-    return NULL;
-
-  /* Layout modern PSL1GHT v2 structure:
-   * 0x00 .. 0x3f: rsxFragmentProgram header (padded to 64 bytes)
-   * 0x40 .. : rsxProgramAttrib array (num_attrib * 12 bytes)
-   * Followed by: intermediate payload (offset tables + constants + strings)
-   * Followed by: hardware microcode aligned to 16 bytes */
-  const uint32_t new_attr_off    = 64;
-  const uint32_t new_payload_off = new_attr_off + (num_attrib * sizeof(rsxProgramAttrib));
-  const uint32_t payload_len     = ucode_off - old_payload_start;
-  const uint32_t new_ucode_off   = (new_payload_off + payload_len + 15) & ~15;
-  const uint32_t ucode_len       = num_insn * 16;
-  const uint32_t new_total_size  = new_ucode_off + ucode_len;
-
-  rsxFragmentProgram *new_fp = calloc(1, new_total_size);
-  if(new_fp == NULL)
-    return NULL;
-
-  char *dst_base = (char *)new_fp;
-  const char *src_base = (const char *)raw_data;
-
-  /* Copy intermediate payload and microcode */
-  if(payload_len > 0)
-    memcpy(dst_base + new_payload_off, src_base + old_payload_start, payload_len);
-  if(ucode_len > 0 && ucode_off + ucode_len <= raw_size)
-    memcpy(dst_base + new_ucode_off, src_base + ucode_off, ucode_len);
-
-  const int32_t delta = (int32_t)new_payload_off - (int32_t)old_payload_start;
-
-  /* Populate converted 12-byte rsxProgramAttrib array */
-  rsxProgramAttrib *new_attrs = (rsxProgramAttrib *)(dst_base + new_attr_off);
-  for(uint16_t i = 0; i < num_attrib; i++) {
-    new_attrs[i].name_off = (old_attrs[i].name_off != 0) ? (old_attrs[i].name_off + delta) : 0;
-    new_attrs[i].index    = old_attrs[i].index;
-    new_attrs[i].type     = 0;
-    new_attrs[i]._pad0[0] = 0;
-    new_attrs[i]._pad0[1] = 0;
-    new_attrs[i]._pad0[2] = 0;
-  }
-
-  /* If constants exist, adjust their internal pointers (name_off and offset table index) */
-  const uint32_t new_const_off = (num_const > 0) ? (const_off + delta) : 0;
-  if(num_const > 0 && new_const_off < new_total_size) {
-    rsxProgramConst *new_consts = (rsxProgramConst *)(dst_base + new_const_off);
-    for(uint32_t i = 0; i < num_const; i++) {
-      if(new_consts[i].name_off != 0)
-        new_consts[i].name_off += delta;
-      /* In fragment programs, c->index holds byte offset from fp to rsxConstOffsetTable */
-      new_consts[i].index += delta;
-
-      /* Remap legacy libreality shader parameter types to PSL1GHT v2 constants.
-       * In legacy libreality (2011 cgcomp):
-       * - type 4 with count 4 represents a 4x4 float matrix uniform ('u_colormtx').
-       *   In PSL1GHT v2, PARAM_FLOAT4x4 is 11, whereas type 4 is PARAM_BOOL4.
-       *   If left as type 4, rsxSetFragmentProgramParameter only writes 1 vector (row 0),
-       *   leaving rows 1, 2, 3 uninitialized (zeros) in RSX GDDR3 microcode, causing the
-       *   fragment shader to evaluate green and blue components to 0 (completely black video).
-       * - type 3 with count 1 represents a float4 vector uniform ('u_color').
-       *   In PSL1GHT v2, PARAM_FLOAT4 is 9, whereas type 3 is PARAM_BOOL3.
-       * - type 0 with count 1 represents a scalar float uniform ('u_blend').
-       *   In PSL1GHT v2, PARAM_FLOAT is 5, whereas type 0 is PARAM_BOOL.
-       */
-      if(new_consts[i].count == 4 && (new_consts[i].type == 4 || new_consts[i].type == PARAM_FLOAT4x4)) {
-        new_consts[i].type = PARAM_FLOAT4x4;
-      } else if(new_consts[i].type == 3 || (new_consts[i].count == 1 && new_consts[i].type == PARAM_FLOAT4)) {
-        new_consts[i].type = PARAM_FLOAT4;
-      } else if(new_consts[i].type == 0 && new_consts[i].count == 1) {
-        new_consts[i].type = PARAM_FLOAT;
-      }
+  /* Extra matrix header entry is emitted before each 4-row matrix so row[0..3]
+   * follow it immediately with names "<name>[0]" .. "<name>[3]". */
+  uint16_t extra_matrix_headers = 0;
+  uint32_t total_ucode_offs = 0;
+  for(uint16_t i = 0; i < num_const; i++) {
+    const legacyV2Const *c = &old_consts[i];
+    if(c->is_internal)
+      continue;
+    if(c->count == 4 || c->type == LEGACY_PARAM_FLOAT4x4)
+      extra_matrix_headers++;
+    if(c->index + 4u <= raw_size) {
+      uint32_t ocnt = 0;
+      memcpy(&ocnt, src + c->index, sizeof(ocnt));
+      if(ocnt <= (raw_size - (c->index + 4u)) / 4u)
+        total_ucode_offs += ocnt;
     }
   }
 
-  /**
-   * Hardware RSX/NV40 Texture Coordinate Routing & Control (NV40_3D_TEX_COORD_CONTROL):
-   * In NV40 architecture, rsxLoadFragmentProgramLocation programs register 0x0B40 + unit*4
-   * for each bit set in fp->texcoords (units 0 through 9). The written payload is:
-   *   (texcoord3D_bit ? 0x10 : 0) | (texcoord2D_bit ? 1 : 0)
-   * If a bit in fp->texcoords is 0, the write to that unit is completely bypassed,
-   * leaving whatever stale state was previously programmed in that hardware register.
-   *
-   * Architectural Requirements:
-   * 1. fp->texcoords MUST have all 10 interpolator units enabled (0x3FF). This guarantees
-   *    that rsxLoadFragmentProgramLocation will explicitly update NV40_3D_TEX_COORD_CONTROL(0..9)
-   *    on every shader bind, deterministically resetting inactive units to 0.
-   * 2. In NV40 / RPCS3, when an interpolator is marked 2D in texcoord2D, the hardware
-   *    forces the 3rd vector component (Z) to 0.0f. In Movian shaders, interpolator 0
-   *    (TEX0, attribute index 4) is 'f_col_mul' (RGBA color multiplier) and interpolator 1
-   *    (TEX1, attribute index 5) is 'f_col_off' (RGBA color offset). Marking unit 0 as 2D
-   *    eradicates the Blue channel (Z) from all UI drawing, turning white and grey theme
-   *    colors into pure yellow/olive (R == G, B == 0).
-   * 3. The authentic 2D texture coordinates in UI shaders ('f_tex.fp', 'f_tex_blur.fp', etc.)
-   *    reside at attribute index 6 ('f_tex'), which corresponds to interpolator unit 2
-   *    (unit = index - 4 = 6 - 4 = 2). In video shaders ('yuv2rgb_1f_norm.fp'), 'f_tex0' is
-   *    at index 4 (unit 0) and 'f_tex1' is at index 5 (unit 1).
-   * 4. Texture sampler bindings ('u_t0'..'u_t15') are uniforms, not interpolators. They must
-   *    never be used to compute texcoords or texcoord2D bitmasks.
-   */
+  const uint16_t param_count = (uint16_t)(num_attr + num_const + extra_matrix_headers);
+
+  rsx_strtab_t st;
+  if(rsx_strtab_init(&st) != 0)
+    return NULL;
+
+  rsxShaderParameter *params = param_count ? calloc(param_count, sizeof(*params)) : NULL;
+  uint32_t *ucode_offs_buf = total_ucode_offs ? calloc(total_ucode_offs, sizeof(uint32_t)) : NULL;
+  uint32_t *param_off_idx = param_count ? calloc(param_count, sizeof(uint32_t)) : NULL;
+  if((param_count && (params == NULL || param_off_idx == NULL)) ||
+     (total_ucode_offs && ucode_offs_buf == NULL)) {
+    free(params);
+    free(ucode_offs_buf);
+    free(param_off_idx);
+    rsx_strtab_free(&st);
+    return NULL;
+  }
+
+  uint16_t pi = 0;
   uint16_t active_texcoords = 0xff;
   uint16_t active_texcoord2D = 0;
 
-  for(uint16_t i = 0; i < num_attrib; i++) {
-    if(old_attrs[i].name_off != 0 && old_attrs[i].name_off < raw_size) {
-      const char *name = (const char *)raw_data + old_attrs[i].name_off;
-      if((strncmp(name, "f_tex", 5) == 0 || strncmp(name, "f_Tex", 5) == 0) &&
-         old_attrs[i].index >= 4 && old_attrs[i].index < 12) {
-        uint32_t unit = old_attrs[i].index - 4;
-        active_texcoord2D |= (1u << unit);
-      }
+  for(uint16_t i = 0; i < num_attr; i++) {
+    uint32_t name_off = 0, index = 0;
+    uint8_t old_type = 0;
+    if(is_v2) {
+      const legacyV2Attrib *a = (const legacyV2Attrib *)(src + attr_off + i * sizeof(legacyV2Attrib));
+      name_off = a->name_off;
+      index = a->index;
+      old_type = a->type;
+    } else {
+      const realityProgramAttrib *a = (const realityProgramAttrib *)(src + attr_off + i * sizeof(realityProgramAttrib));
+      name_off = a->name_off;
+      index = a->index;
     }
+
+    const char *aname = safe_str_at(src, raw_size, name_off);
+    int is_sampler = (old_type == LEGACY_PARAM_SAMPLER2D) ||
+                     (strncasecmp(aname, "u_t", 3) == 0 && aname[3] >= '0' && aname[3] <= '9');
+
+    params[pi].name    = rsx_strtab_add(&st, aname);
+    params[pi].paramno = -1;
+    params[pi].flags   = RSX_SHADER_PARAM_REFERENCED;
+
+    if(is_sampler) {
+      params[pi].index = (uint16_t)index;
+      params[pi].type  = RSX_SHADER_TYPE_SAMPLER2D;
+      params[pi].rows  = 0;
+      params[pi].cols  = 0;
+      params[pi].res   = RSX_SHADER_RES_TEXUNIT;
+      params[pi].var   = RSX_SHADER_UNIFORM;
+    } else {
+      if(strncasecmp(aname, "f_tex", 5) == 0 && index >= 4 && index < 12)
+        active_texcoord2D |= (1u << (index - 4));
+      params[pi].index = (index >= 4) ? (uint16_t)(index - 4) : (uint16_t)index;
+      params[pi].type  = RSX_SHADER_TYPE_FLOAT;
+      params[pi].rows  = 0;
+      params[pi].cols  = 4;
+      params[pi].res   = RSX_SHADER_RES_TEXCOORD;
+      params[pi].var   = RSX_SHADER_VARYING;
+    }
+    pi++;
   }
 
-  /* Fill v2 fragment program header */
-  new_fp->magic       = 0x4650;
-  new_fp->_pad0       = 0;
-  new_fp->num_regs    = (uint16_t)(num_regs >= 2 ? num_regs : 2);
-  new_fp->num_attr    = num_attrib;
-  new_fp->num_const   = (uint16_t)num_const;
-  new_fp->num_insn    = num_insn;
-  new_fp->attr_off    = new_attr_off;
-  new_fp->const_off   = new_const_off;
-  new_fp->ucode_off   = new_ucode_off;
-  new_fp->fp_control  = 0x40 | (active_texcoords ? 0x8000 : 0);
-  new_fp->texcoords   = active_texcoords;
-  new_fp->texcoord2D  = active_texcoord2D;
-  new_fp->texcoord3D  = active_texcoords & ~active_texcoord2D;
-  new_fp->_pad1       = 0;
+  uint32_t off_cursor = 0;
+  const char *active_matrix_name = NULL;
+  uint32_t active_matrix_rows_left = 0;
+  uint32_t active_matrix_row_idx = 0;
 
-  return new_fp;
+  for(uint16_t i = 0; i < num_const; i++) {
+    const legacyV2Const *c = &old_consts[i];
+    if(c->is_internal)
+      continue;
+
+    const char *cname = safe_str_at(src, raw_size, c->name_off);
+    uint32_t ocnt = 0;
+    if(c->index + 4u <= raw_size) {
+      memcpy(&ocnt, src + c->index, sizeof(ocnt));
+      if(ocnt > (raw_size - (c->index + 4u)) / 4u)
+        ocnt = 0;
+    }
+
+    int is_matrix = (c->count == 4 || c->type == LEGACY_PARAM_FLOAT4x4 ||
+                     (!is_v2 && c->count == 4 && c->type == 4));
+    char row_buf[128];
+
+    if(is_matrix) {
+      /* Emit matrix parent entry first so __rsxGetMatrixRow() resolves +1..+4 */
+      params[pi].name    = rsx_strtab_add(&st, cname);
+      params[pi].type    = RSX_SHADER_TYPE_FLOAT;
+      params[pi].rows    = 4;
+      params[pi].cols    = 4;
+      params[pi].res     = RSX_SHADER_RES_NONE;
+      params[pi].var     = RSX_SHADER_UNIFORM;
+      params[pi].flags   = RSX_SHADER_PARAM_REFERENCED;
+      params[pi].paramno = -1;
+      pi++;
+
+      active_matrix_name = cname;
+      active_matrix_rows_left = 4;
+      active_matrix_row_idx = 0;
+    }
+
+    const char *entry_name = cname;
+    uint8_t cols = 4;
+    if(active_matrix_name != NULL && active_matrix_rows_left > 0) {
+      snprintf(row_buf, sizeof(row_buf), "%s[%u]", active_matrix_name, active_matrix_row_idx++);
+      active_matrix_rows_left--;
+      entry_name = row_buf;
+      cols = 4;
+    } else if(c->type == LEGACY_PARAM_FLOAT || (!is_v2 && c->type == 0 && c->count == 1)) {
+      cols = 1;
+    }
+
+    params[pi].name             = rsx_strtab_add(&st, entry_name);
+    params[pi].ucodeOffsetCount = (uint16_t)ocnt;
+    params[pi].type             = RSX_SHADER_TYPE_FLOAT;
+    params[pi].rows             = 0;
+    params[pi].cols             = cols;
+    params[pi].res              = RSX_SHADER_RES_NONE;
+    params[pi].var              = RSX_SHADER_UNIFORM;
+    params[pi].flags            = RSX_SHADER_PARAM_REFERENCED;
+    params[pi].paramno          = -1;
+
+    if(ocnt > 0 && off_cursor + ocnt <= total_ucode_offs) {
+      param_off_idx[pi] = off_cursor + 1u; /* 1-based sentinel; 0 means none */
+      memcpy(&ucode_offs_buf[off_cursor], src + c->index + 4u, ocnt * sizeof(uint32_t));
+      off_cursor += ocnt;
+    }
+    pi++;
+  }
+
+  /* Assemble rsxShaderProgram container layout:
+   * 0x00 header (64B) | 0x40 ucode (16B aligned) | params | ucodeOffsets | strings */
+  const uint32_t hdr_size     = sizeof(rsxShaderProgram);
+  const uint32_t new_ucode_off = hdr_size;
+  const uint32_t params_off   = align_up(new_ucode_off + ucode_len, 4);
+  const uint32_t params_bytes = (uint32_t)pi * sizeof(rsxShaderParameter);
+  const uint32_t offs_off     = align_up(params_off + params_bytes, 4);
+  const uint32_t offs_bytes   = off_cursor * sizeof(uint32_t);
+  const uint32_t strings_off  = offs_off + offs_bytes;
+  const uint32_t total_size   = strings_off + (uint32_t)st.len;
+
+  for(uint16_t i = 0; i < pi; i++) {
+    if(param_off_idx[i] != 0)
+      params[i].ucodeOffsets = offs_off + (param_off_idx[i] - 1u) * sizeof(uint32_t);
+  }
+
+  rsxShaderProgram *out = calloc(1, total_size);
+  if(out == NULL) {
+    free(params);
+    free(ucode_offs_buf);
+    free(param_off_idx);
+    rsx_strtab_free(&st);
+    return NULL;
+  }
+
+  out->magic          = RSX_SHADER_MAGIC;
+  out->version        = RSX_SHADER_VERSION;
+  out->profile        = RSX_SHADER_FRAGMENT;
+  out->size           = total_size;
+  out->ucode          = new_ucode_off;
+  out->ucodeSize      = ucode_len;
+  out->parameters     = pi ? params_off : 0;
+  out->parameterCount = pi;
+  out->constants      = 0;
+  out->constantCount  = 0;
+  out->strings        = strings_off;
+
+  out->program.fragment.inputMask          = 0;
+  out->program.fragment.texCoordsInputMask = active_texcoords;
+  out->program.fragment.texCoords2D        = active_texcoord2D;
+  out->program.fragment.texCoordsCentroid  = 0;
+  out->program.fragment.registerCount      = (uint8_t)(num_regs >= 2 ? (num_regs > 255 ? 255 : num_regs) : 2);
+  out->program.fragment.flags              = 0; /* R0 color output (0x40 in NV40TCL_FP_CONTROL) */
+
+  char *dst = (char *)out;
+  if(ucode_len > 0)
+    memcpy(dst + new_ucode_off, src + ucode_off, ucode_len);
+  if(params_bytes > 0)
+    memcpy(dst + params_off, params, params_bytes);
+  if(offs_bytes > 0)
+    memcpy(dst + offs_off, ucode_offs_buf, offs_bytes);
+  memcpy(dst + strings_off, st.data, st.len);
+
+  free(params);
+  free(ucode_offs_buf);
+  free(param_off_idx);
+  rsx_strtab_free(&st);
+  return out;
 }
 
 /**
@@ -773,14 +1038,11 @@ rsx_set_vp(glw_root_t *root, rsx_vp_t *rvp)
   const rsxVertexProgram *vp = rvp->rvp_binary;
   rsxLoadVertexProgramBlock(root->gr_be.be_ctx, vp, rvp->rvp_ucode);
 
-  /* Upload internal shader constants using raw float emitter to avoid librsx fctidz truncation */
-  const u16 num_consts = rsxVertexProgramGetNumConst(vp);
-  const rsxProgramConst *consts = rsxVertexProgramGetConsts(vp);
-  if(consts != NULL) {
-    for(u16 i = 0; i < num_consts; i++) {
-      if(consts[i].is_internal) {
-        glw_rsx_set_vp_constant_4f(root->gr_be.be_ctx, consts[i].index, (const float *)consts[i].values, 1);
-      }
+  /* Upload internal literal constants using raw float emitter */
+  if(vp->constants != 0 && vp->constantCount > 0) {
+    const rsxShaderConstant *consts = (const rsxShaderConstant *)((const char *)vp + vp->constants);
+    for(u16 i = 0; i < vp->constantCount; i++) {
+      glw_rsx_set_vp_constant_4f(root->gr_be.be_ctx, consts[i].index, consts[i].value, 1);
     }
   }
 }

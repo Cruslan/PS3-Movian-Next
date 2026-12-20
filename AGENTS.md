@@ -1964,6 +1964,32 @@ Transitioning from GCC 7.2.0 to GCC 13.2.0 with `-Wall -Werror` required resolvi
 ### 3. Verification
 * Verified `fa_smb2.c` (`CLEAN`), `fa_buffer.c`, and `fa_imageloader.c` with GCC `-fanalyzer` (`0` new warnings), and completed a clean `-flto` PS3 build (`make -j$(nproc)` -> exit `0`), packaging `build/movian-next-20261210_215407.pkg`.
 
+---
+
+## 76. PS3 Video EOF Loop & SMB2 Cancellable Teardown Fix (Completed)
+
+### 1. Root Cause
+* **[src/fileaccess/fa_libav.c](src/fileaccess/fa_libav.c):** `fa_libav_read()` forwarded `fa_read()`'s `0` return on EOF directly to FFmpeg 9.0 `AVIOContext` (`aviobuf.c`), which requires `AVERROR_EOF` (`< 0`). Returning `0` left `eof_reached == 0` and trapped `avio_read()` (`size > 32768`) or demuxer `!avio_feof()` loops in an infinite spin on `mp_player_thread`, leaving `active_media == 1` (blocking standby timers) and hanging `glw_ps3_mainloop` in `video_playback_destroy()` -> `hts_thread_join(&mp->mp_player_thread)` on Circle/close.
+* **[src/fileaccess/fa_buffer.c](src/fileaccess/fa_buffer.c):** `fab_read()` did not check `cancellable_is_cancelled(bf->bf_outbound_cancellable)` (allowing EOF `size = 0` clamps and cache hits to ignore cancellation) and unconditionally overwrote `bf->bf_size = bf->bf_fpos` even on `r < 0` I/O failures.
+* **[src/fileaccess/smb/fa_smb2.c](src/fileaccess/smb/fa_smb2.c):** `smb2_fa_read()` and `smb2_fa_close()` invoked blocking `smb2_pread()` / `smb2_close()` (`libsmb2` `wait_for_reply()` ignores `cancellable_t`), stalling UI teardown joins for up to `SMB2_IO_TIMEOUT_SEC` (20s) per call during mid-playback exits.
+
+### 2. Changes
+* **[src/fileaccess/fa_libav.c](src/fileaccess/fa_libav.c):** Updated `fa_libav_read()` to translate `0` (when `size > 0`) to `AVERROR_EOF` and `-1` to `AVERROR(EIO)`.
+* **[src/fileaccess/fa_buffer.c](src/fileaccess/fa_buffer.c):** Added `cancellable_is_cancelled(bf->bf_outbound_cancellable)` guards in `fab_read()` and `fab_seek()`, safely guarded `bf->bf_fpos >= bf->bf_size` against signed/unsigned wrap, and prevented `bf->bf_size` truncation on `r < 0` read errors.
+* **[src/fileaccess/smb/fa_smb2.c](src/fileaccess/smb/fa_smb2.c):** Added `sf_broken` tracking and a heap-backed `smb2_wait_cancellable()` loop (`poll()` at 100 ms intervals) using `smb2_pread_async()` and `smb2_close_async()`, skipping blocking network close/disconnect on cancelled or broken handles while queuing `smb2_close_async()` so `smb2_destroy_context()` frees `smb2fh` without leaking or hanging.
+
+### 3. Build Verification
+* Compiled `build/src/fileaccess/fa_libav.o`, `build/src/fileaccess/fa_buffer.o`, and `build/src/fileaccess/smb/fa_smb2.o` with `-Wall -Werror` (`0` warnings) and linked `build/movian.elf` and `build/movian.self` cleanly via `make BUILDDIR=build -j$(nproc) self` (exit `0`).
+
+---
+
+## 77. SDK Migration to `Cruslan/ps3dev` `nightly-2026-12-20` & `rsxShaderProgram` Compatibility (Completed)
+
+### 1. Changes
+* **[Makefile](Makefile) & [README.md](README.md):** Bumped `SDK_RELEASE` from `nightly-2026-11-05` to `nightly-2026-12-20` (`PSL1GHT @ 8f7a257` with 8 minimal atomic patches + `rsx-cgc`/`librsxcgc`). Replaced dropped `Darwin-*` prebuilt asset URLs with an explicit error pointing to building `Cruslan/ps3dev` from source.
+* **[src/ui/glw/glw_rsx.c](src/ui/glw/glw_rsx.c):** Updated `rsx_modernize_vp()` and `rsx_modernize_fp()` to accept the new `"RSXS"` (`RSX_SHADER_MAGIC`) `rsxShaderProgram` container directly and convert existing `cgcomp` v2 / legacy v1 shader binaries at runtime (expanding `u_colormtx` rows for `__rsxGetMatrixRow()`, mapping `u_t0..5` to `RSX_SHADER_RES_TEXUNIT`, and uploading VP literals via `vp->constants`).
+
+
 
 
 
