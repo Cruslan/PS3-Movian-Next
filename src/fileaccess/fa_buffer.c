@@ -323,6 +323,9 @@ fab_seek(fa_handle_t *handle, int64_t pos, int whence, int lazy)
   fa_handle_t *src = bf->bf_src;
   int64_t np;
 
+  if(cancellable_is_cancelled(bf->bf_outbound_cancellable))
+    return -1;
+
 
   switch(whence) {
   case SEEK_SET:
@@ -426,17 +429,28 @@ fab_read(fa_handle_t *handle, void *buf, size_t size)
   buffered_file_t *bf = (buffered_file_t *)handle;
   fa_handle_t *src = bf->bf_src;
 
+  /* Abort immediately even on cache hits or EOF when playback is cancelled. */
+  if(cancellable_is_cancelled(bf->bf_outbound_cancellable))
+    return -1;
+
   if(bf->bf_mem == NULL) {
     bf->bf_mem = halloc(bf->bf_mem_size);
     if(bf->bf_mem == NULL)
       return -1;
   }
 
-  if(bf->bf_size != -1 && bf->bf_fpos + size > bf->bf_size)
-    size = bf->bf_size - bf->bf_fpos;
+  if(bf->bf_size != -1) {
+    if(bf->bf_fpos >= bf->bf_size)
+      return 0;
+    if(bf->bf_fpos + (int64_t)size > bf->bf_size)
+      size = (size_t)(bf->bf_size - bf->bf_fpos);
+  }
 
   size_t rval = 0;
   while(size > 0) {
+    if(cancellable_is_cancelled(bf->bf_outbound_cancellable))
+      return -1;
+
     int mpos = -1;
     int cs = resolve_zone(bf, bf->bf_fpos, size, &mpos);
     if(cs > 0) {
@@ -464,8 +478,10 @@ fab_read(fa_handle_t *handle, void *buf, size_t size)
 	size -= r;
       }
       if(r != rreq) {
-	bf->bf_size = bf->bf_fpos;
-	return r < 0 ? r : rval;
+        /* Only record EOF on clean short/zero read; never truncate bf_size on I/O error. */
+        if(r >= 0)
+          bf->bf_size = bf->bf_fpos;
+        return r < 0 ? r : rval;
       }
       continue;
     }
@@ -481,7 +497,8 @@ fab_read(fa_handle_t *handle, void *buf, size_t size)
     int r = src->fh_proto->fap_read(src, bf->bf_mem + bf->bf_mem_ptr,
 				    bf->bf_min_request);
     if(r < 1) {
-      bf->bf_size = bf->bf_fpos;
+      if(r == 0)
+        bf->bf_size = bf->bf_fpos;
       return r < 0 ? r : rval;
     }
 

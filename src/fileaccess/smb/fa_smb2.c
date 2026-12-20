@@ -22,6 +22,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#if defined(PLATFORM_PS3) || defined(__PPU__) || defined(PS3)
+#include <sys/time.h>
+#include <net/poll.h>
+#else
+#include <poll.h>
+#endif
 
 #include <smb2/smb2.h>
 #include <smb2/libsmb2.h>
@@ -95,7 +102,19 @@ typedef struct smb2_file {
   uint32_t sf_max_read;
   uint32_t sf_max_write;
   int sf_is_bg;
+  int sf_broken;
 } smb2_file_t;
+
+/**
+ * Heap-allocated completion state for cancellable async SMB2 PDUs.
+ * If cancelled before the server replies, the caller marks aborted = 1 so
+ * smb2_destroy_context()'s SMB2_STATUS_SHUTDOWN flush frees it safely.
+ */
+typedef struct smb2_async_op_state {
+  int done;
+  int aborted;
+  int status;
+} smb2_async_op_state_t;
 
 static LIST_HEAD(, smb2_session) smb2_sessions;
 static hts_mutex_t smb2_pool_mutex;
@@ -975,6 +994,81 @@ smb2_fa_open(fa_protocol_t *fap, const char *url, char *errbuf, size_t errlen,
 }
 
 /**
+ * Completion callback for cancellable async SMB2 read/close requests.
+ */
+static void
+smb2_async_op_cb(struct smb2_context *smb2, int status,
+                 void *command_data, void *private_data)
+{
+  smb2_async_op_state_t *st = private_data;
+  (void)smb2;
+  (void)command_data;
+
+  if(st == NULL)
+    return;
+
+  if(st->aborted) {
+    free(st);
+    return;
+  }
+
+  st->status = status;
+  st->done = 1;
+}
+
+/**
+ * Poll a libsmb2 context in short intervals while honoring cancellable_t.
+ * Prevents GLW UI teardown joins from hanging inside libsmb2's sync poll loop.
+ */
+static int
+smb2_wait_cancellable(smb2_file_t *sf, smb2_async_op_state_t *st)
+{
+  while(!st->done) {
+    if(cancellable_is_cancelled(sf->sf_cancellable)) {
+      st->aborted = 1;
+      sf->sf_broken = 1;
+      return -1;
+    }
+
+    struct pollfd pfd;
+    memset(&pfd, 0, sizeof(pfd));
+    pfd.fd = smb2_get_fd(sf->sf_smb2);
+    pfd.events = smb2_which_events(sf->sf_smb2);
+
+    if(pfd.fd < 0) {
+      usleep(50 * 1000);
+      if(smb2_service(sf->sf_smb2, 0) < 0) {
+        st->aborted = 1;
+        sf->sf_broken = 1;
+        return -1;
+      }
+      continue;
+    }
+
+    int pr = poll(&pfd, 1, 100);
+    if(pr < 0) {
+      if(errno == EINTR)
+        continue;
+      st->aborted = 1;
+      sf->sf_broken = 1;
+      return -1;
+    }
+
+    if(smb2_service(sf->sf_smb2, pfd.revents) < 0) {
+      st->aborted = 1;
+      sf->sf_broken = 1;
+      return -1;
+    }
+  }
+
+  int status = st->status;
+  free(st);
+  if(status < 0)
+    sf->sf_broken = 1;
+  return status;
+}
+
+/**
  * Close an open SMB2 file handle and release its dedicated context.
  */
 static void
@@ -982,19 +1076,35 @@ smb2_fa_close(fa_handle_t *fh)
 {
   smb2_file_t *sf = (smb2_file_t *)fh;
   int is_bg;
+  int skip_net_close;
 
   if(sf == NULL)
     return;
 
   is_bg = sf->sf_is_bg;
-  cancellable_release(sf->sf_cancellable);
+  skip_net_close = sf->sf_broken || cancellable_is_cancelled(sf->sf_cancellable);
 
   if(sf->sf_smb2 != NULL) {
-    if(sf->sf_fh != NULL)
-      smb2_close(sf->sf_smb2, sf->sf_fh);
-    smb2_disconnect_share(sf->sf_smb2);
+    if(sf->sf_fh != NULL) {
+      if(skip_net_close) {
+        /* Queue async close so smb2_destroy_context() frees smb2fh without blocking I/O. */
+        (void)smb2_close_async(sf->sf_smb2, sf->sf_fh, smb2_async_op_cb, NULL);
+      } else {
+        smb2_async_op_state_t *st = calloc(1, sizeof(*st));
+        if(st != NULL &&
+           smb2_close_async(sf->sf_smb2, sf->sf_fh, smb2_async_op_cb, st) == 0) {
+          (void)smb2_wait_cancellable(sf, st);
+        } else {
+          free(st);
+          smb2_close(sf->sf_smb2, sf->sf_fh);
+        }
+      }
+    }
+    if(!sf->sf_broken && !cancellable_is_cancelled(sf->sf_cancellable))
+      smb2_disconnect_share(sf->sf_smb2);
     smb2_destroy_context(sf->sf_smb2);
   }
+  cancellable_release(sf->sf_cancellable);
   free(sf);
 
   if(is_bg)
@@ -1010,7 +1120,7 @@ smb2_fa_read(fa_handle_t *fh, void *buf, size_t size)
   smb2_file_t *sf = (smb2_file_t *)fh;
   size_t total = 0;
 
-  if(cancellable_is_cancelled(sf->sf_cancellable))
+  if(sf->sf_broken || cancellable_is_cancelled(sf->sf_cancellable))
     return -1;
 
   if(sf->sf_pos >= sf->sf_file_size || size == 0)
@@ -1022,13 +1132,25 @@ smb2_fa_read(fa_handle_t *fh, void *buf, size_t size)
   while(total < size) {
     size_t remain = size - total;
     uint32_t chunk = (uint32_t)MIN(remain, (size_t)sf->sf_max_read);
+    smb2_async_op_state_t *st;
     int n;
 
-    if(cancellable_is_cancelled(sf->sf_cancellable))
+    if(sf->sf_broken || cancellable_is_cancelled(sf->sf_cancellable))
       return (total > 0) ? (int)total : -1;
 
-    n = smb2_pread(sf->sf_smb2, sf->sf_fh,
-                   (uint8_t *)buf + total, chunk, sf->sf_pos);
+    st = calloc(1, sizeof(*st));
+    if(st == NULL)
+      return (total > 0) ? (int)total : -1;
+
+    if(smb2_pread_async(sf->sf_smb2, sf->sf_fh,
+                        (uint8_t *)buf + total, chunk, sf->sf_pos,
+                        smb2_async_op_cb, st) < 0) {
+      free(st);
+      sf->sf_broken = 1;
+      return (total > 0) ? (int)total : -1;
+    }
+
+    n = smb2_wait_cancellable(sf, st);
     if(n < 0)
       return (total > 0) ? (int)total : -1;
     if(n == 0)

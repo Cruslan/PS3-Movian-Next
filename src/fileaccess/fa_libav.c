@@ -27,13 +27,23 @@
 #include "fa_libav.h"
 
 /**
- *
+ * AVIO read_packet bridge translating fileaccess semantics to FFmpeg errors.
+ * FFmpeg 9.0 treats a 0 return from read_packet as a 0-byte read rather than
+ * EOF, causing avio_read() to spin indefinitely; return AVERROR_EOF instead.
  */
 static int
 fa_libav_read(void *opaque, uint8_t *buf, int size)
 {
   fa_handle_t *fh = opaque;
-  return fa_read(fh, buf, size);
+  if(size <= 0)
+    return 0;
+
+  int r = fa_read(fh, buf, size);
+  if(r == 0)
+    return AVERROR_EOF;
+  if(r < 0)
+    return (r == -1) ? AVERROR(EIO) : r;
+  return r;
 }
 
 
