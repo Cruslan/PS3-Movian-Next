@@ -1989,6 +1989,34 @@ Transitioning from GCC 7.2.0 to GCC 13.2.0 with `-Wall -Werror` required resolvi
 * **[Makefile](Makefile) & [README.md](README.md):** Bumped `SDK_RELEASE` from `nightly-2026-11-05` to `nightly-2026-12-20` (`PSL1GHT @ 8f7a257` with 8 minimal atomic patches + `rsx-cgc`/`librsxcgc`). Replaced dropped `Darwin-*` prebuilt asset URLs with an explicit error pointing to building `Cruslan/ps3dev` from source.
 * **[src/ui/glw/glw_rsx.c](src/ui/glw/glw_rsx.c):** Updated `rsx_modernize_vp()` and `rsx_modernize_fp()` to accept the new `"RSXS"` (`RSX_SHADER_MAGIC`) `rsxShaderProgram` container directly and convert existing `cgcomp` v2 / legacy v1 shader binaries at runtime (expanding `u_colormtx` rows for `__rsxGetMatrixRow()`, mapping `u_t0..5` to `RSX_SHADER_RES_TEXUNIT`, and uploading VP literals via `vp->constants`).
 
+---
+
+## 78. SDK Bump to `Cruslan/ps3dev` `nightly-2026-12-27` (Completed)
+
+### 1. Changes
+* **[Makefile](Makefile) & [README.md](README.md):** Bumped `SDK_RELEASE` from `nightly-2026-12-20` to `nightly-2026-12-27` (`ps3dev @ 2d92532`, `PSL1GHT @ 7e9a836` with 4 remaining atomic patches `0004`–`0007`, GCC `13.2.0`).
+
+### 2. Build & PKG Verification
+* Freshly built `build/movian-next-20261228_193359.pkg` (`8,205,104` bytes, `ContentID: UP0001-HTSS00004_00-0000000000000000`, `APP_VER=01.20`, `TITLE_ID=HTSS00004`) via `make -j$(nproc) pkg`.
+* Verified PKG header, `pkg -l` / `pkg -x`, `PARAM.SFO`, `ICON0.PNG` (`320x176`), `USRDIR/EBOOT.BIN` (`SCE\x00` ver 2, `orig_elf=19,418,456` bytes, 32-byte zero tail per `PSL1GHT` `pkg.c` 64-byte NPDRM alignment), and stripped Cell LV2 PPC64 ELF.
+
+---
+
+## 79. Native `rsx-cgc` Shader Pipeline Migration (Completed)
+
+### 1. Changes
+* **[res/shaders/cg/](res/shaders/cg/):** Ported all 10 active RSX shaders (`v1.cg`, `yuv2rgb_v.cg`, `f_flat.cg`, `f_flat_stencil.cg`, `f_tex.cg`, `f_tex_blur.cg`, `f_tex_stencil.cg`, `f_tex_stencil_blur.cg`, `yuv2rgb_1f_norm.cg`, `yuv2rgb_2f_norm.cg`) using direct `main(...)` parameters (no struct prefixes), explicit `ATTR0..2` / `TEXCOORD0..3` / `TEXUNIT0..5` semantics, and row-vector `mul(v, M)` order matching Movian's column-major `u_modelview` and `u_colormtx` matrices.
+* **[Makefile](Makefile), [res/shaders/rsx/Makefile](res/shaders/rsx/Makefile) & [README.md](README.md):** Replaced the retired `cgc` + `cgcomp` two-stage pipeline with single-stage `$(RSX_CGC) -profile rsx_vp/rsx_fp -bin` (with `-O3` for FP), removing the `nvidia-cg-toolkit` build dependency.
+* **[res/shaders/rsx/](res/shaders/rsx/):** Recompiled all 10 `.vp`/`.fp` assets into native big-endian `"RSXS"` (`rsxShaderProgram`) containers verified against every `glw_rsx.c` lookup name, `tc_in`/`tc_2d` mask, and `u_colormtx[0..3]` row descriptor.
+
+---
+
+## 80. Dynamic `latest` Nightly & All-Rounder Cell PPE Flags (Completed)
+
+### 1. Changes
+* **[Makefile](Makefile) & [README.md](README.md):** Changed `SDK_RELEASE` default to `latest` (resolving the newest non-draft `Cruslan/ps3dev` release with `ps3dev-linux-X64.tar.gz` via GitHub API, fallback `nightly-2026-12-27`).
+* **[Makefile](Makefile):** Kept minimal `-mcpu=cell` (since GCC `13.2.0` already sets `-mtune=cell`, `-maltivec`, `-mhard-float`, `-mmfcrf` on and `-mmultiple`, `-mstring`, `-mstrict-align` off), with `-fmodulo-sched` left off.
+
 
 
 

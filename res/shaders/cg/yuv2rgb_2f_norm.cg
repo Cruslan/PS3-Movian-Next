@@ -1,0 +1,33 @@
+/*
+ * Dual-frame blended planar YUV-to-RGB fragment shader (RSX / rsx-cgc).
+ * Matrix multiplication uses row-vector form mul(v, M) to match Movian's
+ * column-major u_colormtx layout (gv_cmatrix_cur).
+ */
+float4 main(
+  float2            f_tex0     : TEXCOORD0,
+  float2            f_tex1     : TEXCOORD1,
+  uniform sampler2D u_t0       : TEXUNIT0,
+  uniform sampler2D u_t1       : TEXUNIT1,
+  uniform sampler2D u_t2       : TEXUNIT2,
+  uniform sampler2D u_t3       : TEXUNIT3,
+  uniform sampler2D u_t4       : TEXUNIT4,
+  uniform sampler2D u_t5       : TEXUNIT5,
+  uniform float4x4  u_colormtx,
+  uniform float4    u_color,
+  uniform float     u_blend
+) : COLOR0
+{
+  float3 rgb1 = mul(float4(tex2D(u_t0, f_tex0).r,
+                           tex2D(u_t1, f_tex0).r,
+                           tex2D(u_t2, f_tex0).r,
+                           1.0f),
+                    u_colormtx).rgb;
+
+  float3 rgb2 = mul(float4(tex2D(u_t3, f_tex1).r,
+                           tex2D(u_t4, f_tex1).r,
+                           tex2D(u_t5, f_tex1).r,
+                           1.0f),
+                    u_colormtx).rgb;
+
+  return float4(lerp(rgb2, rgb1, u_blend), u_color.a);
+}

@@ -1,0 +1,21 @@
+/*
+ * Single-frame planar YUV-to-RGB fragment shader (RSX / rsx-cgc).
+ * Matrix multiplication uses row-vector form mul(v, M) to match Movian's
+ * column-major u_colormtx layout (gv_cmatrix_cur).
+ */
+float4 main(
+  float2            f_tex0     : TEXCOORD0,
+  uniform sampler2D u_t0       : TEXUNIT0,
+  uniform sampler2D u_t1       : TEXUNIT1,
+  uniform sampler2D u_t2       : TEXUNIT2,
+  uniform float4x4  u_colormtx,
+  uniform float4    u_color
+) : COLOR0
+{
+  float3 rgb = mul(float4(tex2D(u_t0, f_tex0).r,
+                          tex2D(u_t1, f_tex0).r,
+                          tex2D(u_t2, f_tex0).r,
+                          1.0f),
+                   u_colormtx).rgb;
+  return float4(rgb, u_color.a);
+}

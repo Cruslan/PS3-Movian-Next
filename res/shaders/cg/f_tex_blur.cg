@@ -1,0 +1,26 @@
+/*
+ * Blurred textured UI fragment shader (RSX / rsx-cgc).
+ */
+float4 main(
+  float4            f_col_mul : TEXCOORD0,
+  float4            f_col_off : TEXCOORD1,
+  float4            f_tex     : TEXCOORD2,
+  float3            f_blur    : TEXCOORD3,
+  uniform sampler2D u_t0      : TEXUNIT0
+) : COLOR0
+{
+  float2 t = clamp(f_blur.x, 0.0f, 1.0f) * f_blur.yz;
+
+  float4 col =
+    tex2D(u_t0, f_tex.xy + float2( t.x, 0.0f)) +
+    tex2D(u_t0, f_tex.xy - float2( t.x, 0.0f)) +
+    tex2D(u_t0, f_tex.xy + float2(0.0f,  t.y)) +
+    tex2D(u_t0, f_tex.xy - float2(0.0f,  t.y)) +
+    tex2D(u_t0, f_tex.xy + float2( t.x,  t.y)) +
+    tex2D(u_t0, f_tex.xy - float2( t.x,  t.y)) +
+    tex2D(u_t0, f_tex.xy + float2(-t.x,  t.y)) +
+    tex2D(u_t0, f_tex.xy - float2(-t.x,  t.y));
+
+  col = col * 0.125f;
+  return f_col_mul * (col + f_col_off);
+}

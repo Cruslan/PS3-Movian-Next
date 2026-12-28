@@ -19,7 +19,7 @@ Originally designed and architected by **Andreas Öman (Lonelycoder AB)**, Movia
 
 ### 1. Monolithic Single-Stage Build Pipeline & Hermetic SDK
 * **Monolithic Build Architecture:** Inspired by modern PS3 projects such as `PS3-Moonlight`, the multi-stage build system has been unified into a single standalone [Makefile](Makefile). Legacy configure scripts (`configure`, `configure.ps3`, `support/configure.inc`, `config.default`), external `.zip` archives, and trampoline binaries (`eboot.c`, `ziptail.c`) have been completely eliminated.
-* **Hermetic Local SDK (`make prepare`):** The build system automatically detects and links against a local `./ps3dev` SDK or system toolchains. Developers can bootstrap the prebuilt, patched PSL1GHT v2 SDK and PPU GCC compiler suite from [Cruslan/ps3dev](https://github.com/Cruslan/ps3dev) (`nightly-2026-12-20`) with a single `make prepare` command, requiring zero root privileges.
+* **Hermetic Local SDK (`make prepare`):** The build system automatically detects and links against a local `./ps3dev` SDK or system toolchains. Developers can bootstrap the latest prebuilt, patched PSL1GHT v2 nightly SDK and PPU GCC compiler suite from [Cruslan/ps3dev](https://github.com/Cruslan/ps3dev) (`latest`, fallback `nightly-2026-12-27`) with a single `make prepare` command, requiring zero root privileges.
 * **Embedded In-Memory Bundles:** Shaders, flat skins, FreeType fonts, vector SVG icons, ECMAScript runtimes, and internationalization catalogs are compiled directly into the binary `.rodata` section via `support/mkbundle` and `bundle.o`. Resource queries resolve instantly via the `bundle://` virtual filesystem with zero disk lookup latency and zero ZIP overhead.
 * **Streamlined Binary Footprint:** Monolithic executable linking coupled with symbol stripping, Link-Time Optimization (`-flto`), and NPDRM encryption packages the entire application into a lean ~7.6 MB standalone distribution.
 
@@ -165,7 +165,7 @@ Movian Next features a single-command SDK bootstrap and compilation workflow:
 git clone https://github.com/Cruslan/PS3-Movian-Next.git
 cd PS3-Movian-Next
 
-# 2. Bootstrap the patched PSL1GHT v2 SDK from Cruslan/ps3dev (nightly-2026-12-20) into ./ps3dev
+# 2. Bootstrap the latest patched PSL1GHT v2 nightly SDK from Cruslan/ps3dev (fallback: nightly-2026-12-27) into ./ps3dev
 make prepare
 
 # 3. Build the complete application and PS3 packages
@@ -194,12 +194,12 @@ The monolithic build system provides intuitive multi-tier maintenance and clean 
 | `make eboot` | Compiles application code and generates the standalone signed `EBOOT.BIN`. |
 | `make self` | Compiles and generates standard unencrypted `movian.self`. |
 | `make elf` | Preserves and builds relocated `movian.bundle` ELF binary. |
-| `make shaders` | Compiles GLSL shaders into RSX vertex/fragment programs (`.vp` / `.fp`) using `cgc` and `cgcomp`. |
+| `make shaders` | Compiles Cg shaders in `res/shaders/cg/` into native `"RSXS"` RSX vertex/fragment programs (`.vp` / `.fp`) using `rsx-cgc`. |
 | `make clean` | Safely moves Movian application objects (`src/`, `bundles/`, `pkg/`, `movian*`, `*.o`, `*.d`) to trash while preserving expensive third-party libraries (`ext/`, `ffmpeg`). |
 | `make clean-ext` | Cleans compiled third-party dependencies inside `build/ext/` and `build/ffmpeg/`. |
 | `make clean-all` | Combines `clean` and `clean-ext` for a complete application rebuild. |
 | `make distclean` | Safely purges the entire `build/` directory tree for a 100% clean slate. |
-| `make prepare` | Downloads and unpacks the patched PSL1GHT SDK from [Cruslan/ps3dev](https://github.com/Cruslan/ps3dev) (`nightly-2026-12-20`) into `./ps3dev` (preserves existing `./ps3dev` directory or symlink). |
+| `make prepare` | Downloads and unpacks the latest patched PSL1GHT nightly SDK from [Cruslan/ps3dev](https://github.com/Cruslan/ps3dev) (override with `SDK_RELEASE=<tag>`, fallback `nightly-2026-12-27`) into `./ps3dev` (preserves existing `./ps3dev` directory or symlink). |
 
 ---
 

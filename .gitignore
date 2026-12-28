@@ -16,6 +16,7 @@ debian/changelog
 project.xcworkspace/
 xuserdata/
 InfoPlist.h
+ps3dev
 ps3dev/
 *.tar.gz
 .vscode/

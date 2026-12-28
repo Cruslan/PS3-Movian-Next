@@ -1,0 +1,10 @@
+/*
+ * Flat solid-color fragment shader (RSX / rsx-cgc).
+ */
+float4 main(
+  float4 f_col_mul : TEXCOORD0,
+  float4 f_col_off : TEXCOORD1
+) : COLOR0
+{
+  return f_col_mul + f_col_off;
+}

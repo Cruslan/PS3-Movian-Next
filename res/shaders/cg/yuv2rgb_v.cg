@@ -1,0 +1,31 @@
+/*
+ * Video YUV-to-RGB vertex shader (RSX / rsx-cgc).
+ * Matrix multiplication uses row-vector form mul(v, M) to match Movian's
+ * column-major matrix layout uploaded directly into c[0..3] (u_modelview).
+ */
+struct VSOutput {
+  float4 position : POSITION;
+  float2 f_tex0   : TEXCOORD0;
+  float2 f_tex1   : TEXCOORD1;
+};
+
+static const float4x4 projection = float4x4(
+  2.414213f, 0.0f,      0.0f,      0.0f,
+  0.0f,      2.414213f, 0.0f,      0.0f,
+  0.0f,      0.0f,      1.033898f, -1.0f,
+  0.0f,      0.0f,      2.033898f, 0.0f
+);
+
+VSOutput main(
+  float4           a_position  : ATTR0,
+  float4           a_texcoord  : ATTR1,
+  uniform float4x4 u_modelview
+)
+{
+  VSOutput o;
+  float4 view_pos = mul(float4(a_position.xyz, 1.0f), u_modelview);
+  o.position = mul(view_pos, projection);
+  o.f_tex0   = a_texcoord.xy;
+  o.f_tex1   = a_texcoord.zw;
+  return o;
+}

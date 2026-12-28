@@ -39,7 +39,8 @@ ICON0		:= $(CURDIR)/support/ps3icon.png
 SFOXML		:= $(CURDIR)/support/sfo.xml
 
 SDK_REPO	:= Cruslan/ps3dev
-SDK_RELEASE	:= nightly-2026-12-20
+SDK_RELEASE	?= latest
+SDK_FALLBACK	:= nightly-2026-12-27
 HOST_OS		:= $(shell uname -s)
 HOST_ARCH	:= $(shell uname -m)
 
@@ -51,7 +52,7 @@ else
 $(error Unsupported build host: $(HOST_OS)-$(HOST_ARCH))
 endif
 
-SDK_URL		:= https://github.com/$(SDK_REPO)/releases/download/$(SDK_RELEASE)/$(SDK_ASSET)
+SDK_API_URL	:= https://api.github.com/repos/$(SDK_REPO)/releases?per_page=20
 SDK_TAR		:= $(SDK_ASSET)
 
 # Toolchain definitions
@@ -69,8 +70,7 @@ MAKE_SELF	:= $(PS3DEV)/bin/make_self
 SFO		:= $(PS3DEV)/bin/sfo
 PKG		:= $(PS3DEV)/bin/pkg
 MKBUNDLE	:= $(CURDIR)/support/mkbundle
-CGC		?= $(shell which cgc 2>/dev/null || echo /opt/nvidia-cg-toolkit/bin/cgc)
-CGCOMP		?= $(PS3DEV)/bin/cgcomp
+RSX_CGC		?= $(PS3DEV)/bin/rsx-cgc
 
 PROG=${BUILDDIR}/movian
 LIB=${BUILDDIR}/libmovian
@@ -918,21 +918,17 @@ RSX_SHADERS = \
 	$(SHADERS_DIR)/yuv2rgb_1f_norm.fp \
 	$(SHADERS_DIR)/yuv2rgb_2f_norm.fp
 
-$(SHADERS_DIR)/%.fp: res/shaders/glsl/%.glsl
-	@mkdir -p $(dir $@) $(BUILDDIR)
-	$(CGC) -oglsl -profile fp40 $< > $(BUILDDIR)/$*.fp40
-	$(CGCOMP) -a -f $(BUILDDIR)/$*.fp40 $@
-	@gio trash $(BUILDDIR)/$*.fp40 2>/dev/null || true
+$(SHADERS_DIR)/%.fp: res/shaders/cg/%.cg
+	@mkdir -p $(dir $@)
+	$(RSX_CGC) -profile rsx_fp -O3 -bin -o $@ $<
 
-$(SHADERS_DIR)/%.vp: res/shaders/glsl/%.glsl
-	@mkdir -p $(dir $@) $(BUILDDIR)
-	$(CGC) -oglsl -profile vp40 $< > $(BUILDDIR)/$*.vp40
-	$(CGCOMP) -a -v $(BUILDDIR)/$*.vp40 $@
-	@gio trash $(BUILDDIR)/$*.vp40 2>/dev/null || true
+$(SHADERS_DIR)/%.vp: res/shaders/cg/%.cg
+	@mkdir -p $(dir $@)
+	$(RSX_CGC) -profile rsx_vp -bin -o $@ $<
 
 shaders: $(RSX_SHADERS)
 	@gio trash $(BUILDDIR)/bundles/res/shaders/rsx.* 2>/dev/null || true
-	@echo "All RSX shaders compiled successfully to $(SHADERS_DIR)/ with cgcomp."
+	@echo "All RSX shaders compiled successfully to $(SHADERS_DIR)/ with rsx-cgc."
 
 install: $(PKG_FILE)
 	cp $< $(PS3INSTALL)/$(PKGNAME).pkg
@@ -1004,9 +1000,19 @@ prepare:
 		echo "=========================================================="; \
 		exit 0; \
 	fi; \
-	echo "Downloading PS3 SDK ($(SDK_RELEASE)) from $(SDK_URL)..."; \
-	curl --fail --location --progress-bar --output $(SDK_TAR).tmp $(SDK_URL) || { \
-		echo "[prepare] Error: Failed to download SDK ($(SDK_URL))."; \
+	RELEASE_TAG="$(SDK_RELEASE)"; \
+	if [ "$$RELEASE_TAG" = "latest" ]; then \
+		RELEASE_TAG=$$(curl --fail --location --silent --show-error "$(SDK_API_URL)" 2>/dev/null | \
+			python3 -c 'import json,sys; asset=sys.argv[1]; rels=[r for r in json.load(sys.stdin) if not r.get("draft") and any(a.get("name")==asset for a in r.get("assets",[]))]; rels.sort(key=lambda r: r.get("published_at",""), reverse=True); print(rels[0]["tag_name"] if rels else "")' "$(SDK_ASSET)" 2>/dev/null); \
+		if [ -z "$$RELEASE_TAG" ]; then \
+			echo "[prepare] Warning: Could not resolve latest release from GitHub API; falling back to $(SDK_FALLBACK)."; \
+			RELEASE_TAG="$(SDK_FALLBACK)"; \
+		fi; \
+	fi; \
+	SDK_URL="https://github.com/$(SDK_REPO)/releases/download/$$RELEASE_TAG/$(SDK_ASSET)"; \
+	echo "Downloading PS3 SDK ($$RELEASE_TAG) from $$SDK_URL..."; \
+	curl --fail --location --progress-bar --output $(SDK_TAR).tmp "$$SDK_URL" || { \
+		echo "[prepare] Error: Failed to download SDK ($$SDK_URL)."; \
 		gio trash $(SDK_TAR).tmp 2>/dev/null || true; \
 		exit 1; \
 	}; \
@@ -1021,7 +1027,7 @@ prepare:
 	gio trash $(SDK_TAR) 2>/dev/null || true; \
 	echo "=========================================================="; \
 	echo "PS3 SDK environment successfully set up in ./ps3dev."; \
-	echo "Target release: $(SDK_RELEASE) ($(SDK_REPO))"; \
+	echo "Target release: $$RELEASE_TAG ($(SDK_REPO))"; \
 	echo "Project is ready to build. Run 'make -j12' to compile."; \
 	echo "=========================================================="
 

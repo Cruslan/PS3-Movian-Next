@@ -1,0 +1,39 @@
+/*
+ * UI vertex shader (RSX / rsx-cgc).
+ * Matrix multiplication uses row-vector form mul(v, M) to match Movian's
+ * column-major matrix layout uploaded directly into c[0..3] (u_modelview).
+ */
+struct VSOutput {
+  float4 position  : POSITION;
+  float4 f_col_mul : TEXCOORD0;
+  float4 f_col_off : TEXCOORD1;
+  float4 f_tex     : TEXCOORD2;
+  float3 f_blur    : TEXCOORD3;
+};
+
+static const float4x4 projection = float4x4(
+  2.414213f, 0.0f,      0.0f,      0.0f,
+  0.0f,      2.414213f, 0.0f,      0.0f,
+  0.0f,      0.0f,      1.033898f, -1.0f,
+  0.0f,      0.0f,      2.033898f, 0.0f
+);
+
+VSOutput main(
+  float4           a_position     : ATTR0,
+  float4           a_color        : ATTR1,
+  float4           a_texcoord     : ATTR2,
+  uniform float4   u_color,
+  uniform float4   u_color_offset,
+  uniform float4x4 u_modelview,
+  uniform float3   u_blur
+)
+{
+  VSOutput o;
+  float4 view_pos = mul(float4(a_position.xyz, 1.0f), u_modelview);
+  o.position  = mul(view_pos, projection);
+  o.f_col_off = u_color_offset;
+  o.f_col_mul = a_color * u_color;
+  o.f_tex     = a_texcoord;
+  o.f_blur    = float3(u_blur.x + (1.0f - a_position.w), u_blur.yz);
+  return o;
+}
