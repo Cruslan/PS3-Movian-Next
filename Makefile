@@ -1004,8 +1004,10 @@ prepare:
 	fi; \
 	RELEASE_TAG="$(SDK_RELEASE)"; \
 	if [ "$$RELEASE_TAG" = "latest" ]; then \
-		RELEASE_TAG=$$(curl --fail --location --silent --show-error "$(SDK_API_URL)" 2>/dev/null | \
-			python3 -c 'import json,sys; asset=sys.argv[1]; rels=[r for r in json.load(sys.stdin) if not r.get("draft") and any(a.get("name")==asset for a in r.get("assets",[]))]; rels.sort(key=lambda r: r.get("published_at",""), reverse=True); print(rels[0]["tag_name"] if rels else "")' "$(SDK_ASSET)" 2>/dev/null); \
+		if command -v jq >/dev/null 2>&1; then \
+			RELEASE_TAG=$$(curl --fail --location --silent --show-error "$(SDK_API_URL)" 2>/dev/null | \
+				jq -r --arg asset "$(SDK_ASSET)" '[.[] | select((.draft | not) and any(.assets[]?; .name == $$asset))] | sort_by(.published_at // "") | reverse | .[0].tag_name // ""' 2>/dev/null); \
+		fi; \
 		if [ -z "$$RELEASE_TAG" ]; then \
 			echo "[prepare] Warning: Could not resolve latest release from GitHub API; falling back to $(SDK_FALLBACK)."; \
 			RELEASE_TAG="$(SDK_FALLBACK)"; \

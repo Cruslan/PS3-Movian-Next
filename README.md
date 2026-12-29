@@ -142,16 +142,16 @@ To compile Movian Next, you need a standard 64-bit Linux distribution (Gentoo, U
 
 ```bash
 # Ubuntu / Debian
-sudo apt-get install --no-install-recommends build-essential curl tar python3 gio-bin
+sudo apt-get install --no-install-recommends build-essential curl tar jq gio-bin
 
 # Arch Linux
-sudo pacman -S base-devel curl tar python glib2
+sudo pacman -S base-devel curl tar jq glib2
 
 # Fedora
-sudo dnf install @development-tools curl tar python3 glib2
+sudo dnf install @development-tools curl tar jq glib2
 
 # openSUSE
-sudo zypper install --type pattern devel_basis && sudo zypper install curl tar python3 glib2
+sudo zypper install --type pattern devel_basis && sudo zypper install curl tar jq glib2
 ```
 
 ---
