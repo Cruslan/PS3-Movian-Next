@@ -1,7 +1,7 @@
 # Movian Next (PlayStation 3 Modern Edition)
 
 [![Platform](https://img.shields.io/badge/Platform-PlayStation%203-blue.svg)](https://en.wikipedia.org/wiki/PlayStation_3)
-[![SDK](https://img.shields.io/badge/SDK-PSL1GHT%20v2-green.svg)](https://github.com/Cruslan/ps3dev)
+[![SDK](https://img.shields.io/badge/SDK-PSL1GHT%20v2-green.svg)](https://github.com/ps3dev/ps3dev)
 [![Toolchain](https://img.shields.io/badge/Toolchain-PPU%20GCC%2013.2.0%20%2F%207.2.0-orange.svg)](https://github.com/ps3dev/ps3toolchain)
 [![Architecture](https://img.shields.io/badge/Architecture-Cell%20B.E.%20%2B%20RSX-lightgrey.svg)](https://en.wikipedia.org/wiki/Cell_(processor))
 [![Optimization](https://img.shields.io/badge/Optimization--mcpu%3Dcell%20--O2%20--flto-brightgreen.svg)](#compiler-optimization--performance-profile)
@@ -19,7 +19,7 @@ Originally designed and architected by **Andreas Öman (Lonelycoder AB)**, Movia
 
 ### 1. Monolithic Single-Stage Build Pipeline & Hermetic SDK
 * **Monolithic Build Architecture:** Inspired by modern PS3 projects such as `PS3-Moonlight`, the multi-stage build system has been unified into a single standalone [Makefile](Makefile). Legacy configure scripts (`configure`, `configure.ps3`, `support/configure.inc`, `config.default`), external `.zip` archives, and trampoline binaries (`eboot.c`, `ziptail.c`) have been completely eliminated.
-* **Hermetic Local SDK (`make prepare`):** The build system automatically detects and links against a local `./ps3dev` SDK or system toolchains. Developers can bootstrap the latest prebuilt, patched PSL1GHT v2 nightly SDK and PPU GCC compiler suite from [Cruslan/ps3dev](https://github.com/Cruslan/ps3dev) (`latest`, fallback `nightly-2026-12-27`) with a single `make prepare` command, requiring zero root privileges.
+* **Hermetic Local SDK (`make prepare`):** The build system automatically detects and links against a local `./ps3dev` SDK or system toolchains. Developers can bootstrap the latest prebuilt upstream PSL1GHT v2 nightly SDK and PPU GCC compiler suite from [ps3dev/ps3dev](https://github.com/ps3dev/ps3dev) (`latest`, fallback `nightly-2026-12-28`) with a single `make prepare` command, requiring zero root privileges.
 * **Embedded In-Memory Bundles:** Shaders, flat skins, FreeType fonts, vector SVG icons, ECMAScript runtimes, and internationalization catalogs are compiled directly into the binary `.rodata` section via `support/mkbundle` and `bundle.o`. Resource queries resolve instantly via the `bundle://` virtual filesystem with zero disk lookup latency and zero ZIP overhead.
 * **Streamlined Binary Footprint:** Monolithic executable linking coupled with symbol stripping, Link-Time Optimization (`-flto`), and NPDRM encryption packages the entire application into a lean ~7.6 MB standalone distribution.
 
@@ -165,7 +165,7 @@ Movian Next features a single-command SDK bootstrap and compilation workflow:
 git clone https://github.com/Cruslan/PS3-Movian-Next.git
 cd PS3-Movian-Next
 
-# 2. Bootstrap the latest patched PSL1GHT v2 nightly SDK from Cruslan/ps3dev (fallback: nightly-2026-12-27) into ./ps3dev
+# 2. Bootstrap the latest upstream PSL1GHT v2 nightly SDK from ps3dev/ps3dev (fallback: nightly-2026-12-28) into ./ps3dev
 make prepare
 
 # 3. Build the complete application and PS3 packages
@@ -199,7 +199,7 @@ The monolithic build system provides intuitive multi-tier maintenance and clean 
 | `make clean-ext` | Cleans compiled third-party dependencies inside `build/ext/` and `build/ffmpeg/`. |
 | `make clean-all` | Combines `clean` and `clean-ext` for a complete application rebuild. |
 | `make distclean` | Safely purges the entire `build/` directory tree for a 100% clean slate. |
-| `make prepare` | Downloads and unpacks the latest patched PSL1GHT nightly SDK from [Cruslan/ps3dev](https://github.com/Cruslan/ps3dev) (override with `SDK_RELEASE=<tag>`, fallback `nightly-2026-12-27`) into `./ps3dev` (preserves existing `./ps3dev` directory or symlink). |
+| `make prepare` | Downloads and unpacks the latest upstream PSL1GHT nightly SDK from [ps3dev/ps3dev](https://github.com/ps3dev/ps3dev) (override with `SDK_RELEASE=<tag>`, fallback `nightly-2026-12-28`) into `./ps3dev` (preserves existing `./ps3dev` directory or symlink). |
 
 ---
 
